@@ -2,13 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  ACTIONS, CARD_KINDS, LEDGER_EVENT, PHASES, applyAction, blankState, describePhase, foldState, parseState, validateCardStructure,
+  ACTIONS, CARD_KINDS, GATE_COMMAND_NAME, LEDGER_EVENT, PHASES, applyAction, blankState, describePhase, foldState,
+  gateView, parseGateView, parseState, validateCardStructure,
 } from '../lib/state.js';
 
 const SKILL_USER_MESSAGE = {
   type: 'user/message',
   data: { role: 'user', content: [], source: { kind: 'skill-invocation', name: 'engineering-workflow', form: 'instructions' } },
 };
+const switchEvent = value => ({
+  type: 'command/run',
+  data: { commandId: `cmd-${value}`, name: GATE_COMMAND_NAME, args: ` ${value}`, source: { kind: 'user' } },
+});
+const ACTIVATE = switchEvent('on');
 const toolCall = (name, callId, args) => ({ type: 'tool/call', data: { callId, name, arguments: JSON.stringify(args) } });
 const ptcStart = (name, subCallId, args) => ({ type: 'tool/ptc-dispatch-start', data: { subCallId, name, arguments: args } });
 const gateCall = (action, callId, extra = {}) => toolCall('workflow_gate', callId, { action, ...extra });
@@ -52,7 +58,7 @@ const cancelBody = () => ({
 const ALIGNMENT_CARD = 'ewf-1-alignment-1';
 function alignmentCardShown() {
   return fold([
-    SKILL_USER_MESSAGE,
+    ACTIVATE,
     gateCall('begin', 'call-begin', { topic: 'gate' }),
     showCard(ALIGNMENT_CARD, 10, alignmentBody()),
   ]);
@@ -79,14 +85,14 @@ function designConfirmed() {
 
 test('blankState 与设计文档状态结构一致', () => {
   assert.deepEqual(blankState(), {
-    v: 1, active: false, phase: 'inactive', topic: '', workflowSeq: 0, cardSeq: 0, pendingCard: null, lastAction: null,
+    v: 2, active: false, phase: 'inactive', topic: '', workflowSeq: 0, cardSeq: 0, pendingCard: null, lastAction: null, skillLoaded: false,
   });
 });
 
 test('parseState 接受合法状态并拒绝非法状态', () => {
   assert.deepEqual(parseState(blankState()), blankState());
   assert.equal(parseState(designConfirmed()).phase, 'design_confirmed');
-  for (const bad of [null, 1, 'x', [], { ...blankState(), v: 2 }, { ...blankState(), active: 'yes' }, { ...blankState(), phase: 'unknown' }, { ...blankState(), workflowSeq: -1 }, { ...blankState(), cardSeq: 1.5 }, { ...blankState(), topic: 1 }]) {
+  for (const bad of [null, 1, 'x', [], { ...blankState(), v: 1 }, { ...blankState(), active: 'yes' }, { ...blankState(), skillLoaded: 'yes' }, { ...blankState(), phase: 'unknown' }, { ...blankState(), workflowSeq: -1 }, { ...blankState(), cardSeq: 1.5 }, { ...blankState(), topic: 1 }]) {
     assert.throws(() => parseState(bad));
   }
   assert.throws(() => parseState({ ...blankState(), pendingCard: { id: '', kind: 'alignment' } }));
@@ -99,23 +105,60 @@ test('parseState 接受合法状态并拒绝非法状态', () => {
   assert.ok(ACTIONS.includes('request_cancel'));
 });
 
-test('加载 engineering-workflow 技能自动激活门禁（user/message 与 skill 工具调用）', () => {
-  const fromMessage = foldState(blankState(), SKILL_USER_MESSAGE);
-  assert.deepEqual(fromMessage, {
-    v: 1, active: true, phase: 'alignment', topic: '', workflowSeq: 1, cardSeq: 0, pendingCard: null, lastAction: null,
+test('界面开关命令激活门禁，关闭只放开门禁并保留已加载技能标记', () => {
+  const activated = foldState(blankState(), ACTIVATE);
+  assert.deepEqual(activated, {
+    v: 2, active: true, phase: 'alignment', topic: '', workflowSeq: 1, cardSeq: 0, pendingCard: null, lastAction: null, skillLoaded: false,
   });
+  // 打开期间重复打开不重置
+  assert.ok(Object.is(foldState(activated, ACTIVATE), activated));
+  // 大写与额外空白也能识别
+  const upper = { type: 'command/run', data: { commandId: 'cmd-upper', name: GATE_COMMAND_NAME, args: ' On ', source: { kind: 'user' } } };
+  assert.ok(Object.is(foldState(activated, upper), activated));
+
+  const loaded = foldState(activated, SKILL_USER_MESSAGE);
+  assert.equal(loaded.skillLoaded, true);
+  assert.equal(loaded.phase, 'alignment');
+  const begun = foldState(loaded, gateCall('begin', 'call-begin', { topic: 'gate' }));
+  assert.notEqual(begun.pendingCard, null);
+
+  // 关闭开关：放开门禁、清除待确认卡，已加载技能标记保留（不剪裁已加载内容）
+  const off = foldState(begun, switchEvent('off'));
+  assert.equal(off.active, false);
+  assert.equal(off.phase, 'inactive');
+  assert.equal(off.pendingCard, null);
+  assert.equal(off.skillLoaded, true);
+  assert.ok(Object.is(foldState(off, switchEvent('off')), off));
+
+  // 关闭后重新打开：开启新的工作流，技能已加载过不再标记为未加载
+  const reopened = foldState(off, ACTIVATE);
+  assert.equal(reopened.active, true);
+  assert.equal(reopened.phase, 'alignment');
+  assert.equal(reopened.workflowSeq, 2);
+  assert.equal(reopened.skillLoaded, true);
+});
+
+test('加载 engineering-workflow 技能只记录已加载，不激活门禁', () => {
+  const fromMessage = foldState(blankState(), SKILL_USER_MESSAGE);
+  assert.deepEqual(fromMessage, { ...blankState(), skillLoaded: true });
+  assert.equal(fromMessage.active, false);
+  assert.equal(fromMessage.phase, 'inactive');
   const fromCall = foldState(blankState(), toolCall('skill', 'call-skill', { name: 'engineering-workflow' }));
   assert.deepEqual(fromCall, fromMessage);
   const fromPtc = foldState(blankState(), ptcStart('skill', 'call-run:ptc:1', { name: 'engineering-workflow' }));
   assert.deepEqual(fromPtc, fromMessage);
+  assert.ok(Object.is(foldState(fromMessage, SKILL_USER_MESSAGE), fromMessage));
 });
 
-test('未加载技能的事件不激活且返回同一引用（AC7 状态侧）', () => {
+test('无关事件不激活且返回同一引用（AC7 状态侧）', () => {
   const state = blankState();
   const events = [
     { type: 'user/message', data: { role: 'user', content: [], source: { kind: 'user' } } },
     toolCall('skill', 'call-skill', { name: 'other-skill' }),
     ptcStart('skill', 'call-run:ptc:1', { name: 'other-skill' }),
+    { type: 'command/run', data: { commandId: 'c0', name: 'other-command', args: ' on', source: { kind: 'user' } } },
+    { type: 'command/run', data: { commandId: 'c1', name: GATE_COMMAND_NAME, args: ' maybe', source: { kind: 'user' } } },
+    { type: 'command/done', data: { commandId: 'c2', kind: 'success' } },
     { type: 'tool/call', data: { callId: 'c1', name: 'write', arguments: '{"file_path":"a.txt"}' } },
     { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '用户已确认' }] } } },
   ];
@@ -124,19 +167,25 @@ test('未加载技能的事件不激活且返回同一引用（AC7 状态侧）'
   }
 });
 
-test('激活期间再次加载技能不重置阶段；结束后再次加载开启新的工作流', () => {
-  const begun = fold([SKILL_USER_MESSAGE, gateCall('begin', 'call-begin', { topic: 'gate' })], blankState());
-  assert.ok(Object.is(foldState(begun, SKILL_USER_MESSAGE), begun));
-  assert.ok(Object.is(foldState(begun, toolCall('skill', 'call-skill-2', { name: 'engineering-workflow' })), begun));
+test('开关激活期间加载技能只补记 skillLoaded 不重置阶段；结束后重新打开开关开启新的工作流', () => {
+  const begun = fold([ACTIVATE, gateCall('begin', 'call-begin', { topic: 'gate' })], blankState());
+  assert.ok(Object.is(foldState(begun, ACTIVATE), begun));
+  const loaded = foldState(begun, SKILL_USER_MESSAGE);
+  assert.equal(loaded.phase, 'alignment');
+  assert.equal(loaded.topic, 'gate');
+  assert.equal(loaded.pendingCard.id, 'ewf-1-alignment-1');
+  assert.equal(loaded.skillLoaded, true);
+  assert.ok(Object.is(foldState(loaded, toolCall('skill', 'call-skill-2', { name: 'engineering-workflow' })), loaded));
 
   const finished = fold([gateCall('finish', 'call-finish')], designConfirmed());
   assert.equal(finished.active, false);
   assert.equal(finished.phase, 'completed');
   assert.equal(finished.pendingCard, null);
 
-  const reactivated = foldState(finished, SKILL_USER_MESSAGE);
+  const reactivated = foldState(finished, ACTIVATE);
   assert.deepEqual(reactivated, {
-    v: 1, active: true, phase: 'alignment', topic: '', workflowSeq: 2, cardSeq: 0, pendingCard: null, lastAction: null,
+    v: 2, active: true, phase: 'alignment', topic: '', workflowSeq: 2, cardSeq: 0, pendingCard: null, lastAction: null,
+    skillLoaded: finished.skillLoaded,
   });
   const next = foldState(reactivated, gateCall('begin', 'call-begin-2', { topic: 'gate' }));
   assert.equal(next.pendingCard.id, 'ewf-2-alignment-1');
@@ -144,7 +193,7 @@ test('激活期间再次加载技能不重置阶段；结束后再次加载开�
 });
 
 test('begin 设置 topic 并申请对齐卡，非法调用返回原引用', () => {
-  const activated = foldState(blankState(), SKILL_USER_MESSAGE);
+  const activated = foldState(blankState(), ACTIVATE);
   const state = foldState(activated, gateCall('begin', 'call-1', { topic: 'gate' }));
   assert.equal(state.topic, 'gate');
   assert.equal(state.cardSeq, 1);
@@ -179,7 +228,7 @@ test('begin 设置 topic 并申请对齐卡，非法调用返回原引用', () =
 });
 
 test('request_alignment 需要 topic 非空且无 pendingCard', () => {
-  const activated = foldState(blankState(), SKILL_USER_MESSAGE);
+  const activated = foldState(blankState(), ACTIVATE);
   assert.ok(Object.is(applyAction(activated, { action: 'request_alignment' }, 'call-1'), activated), 'no topic yet');
   const shown = alignmentCardShown();
   assert.ok(Object.is(applyAction(shown, { action: 'request_alignment' }, 'call-2'), shown), 'pending card exists');
@@ -232,7 +281,7 @@ test('request_cancel 在 active 且无 pendingCard 时申请取消卡', () => {
 });
 
 test('status 任意阶段合法并记录 lastAction，不改变阶段', () => {
-  const activated = foldState(blankState(), SKILL_USER_MESSAGE);
+  const activated = foldState(blankState(), ACTIVATE);
   const fromBlank = applyAction(blankState(), { action: 'status' }, 'call-0');
   assert.equal(fromBlank.phase, 'inactive');
   assert.deepEqual(fromBlank.lastAction, { callId: 'call-0', action: 'status' });
@@ -246,7 +295,7 @@ test('status 任意阶段合法并记录 lastAction，不改变阶段', () => {
 });
 
 test('未知动作与伪造确认不推进阶段（AC5）', () => {
-  const activated = foldState(blankState(), SKILL_USER_MESSAGE);
+  const activated = foldState(blankState(), ACTIVATE);
   for (const action of ['confirm', 'approve', 'requirements_confirmed', 'design_confirmed', 'advance', 'force', '']) {
     assert.ok(Object.is(applyAction(activated, { action }, `call-${action}`), activated), `action ${action} must not advance`);
   }
@@ -259,7 +308,7 @@ test('未知动作与伪造确认不推进阶段（AC5）', () => {
 });
 
 test('show 事件只在 id 匹配且结构满足当前卡片类型时记录 shownRev', () => {
-  const submitted = fold([SKILL_USER_MESSAGE, gateCall('begin', 'call-begin', { topic: 'gate' })], blankState());
+  const submitted = fold([ACTIVATE, gateCall('begin', 'call-begin', { topic: 'gate' })], blankState());
   const shown = foldState(submitted, showCard(ALIGNMENT_CARD, 10, alignmentBody()));
   assert.deepEqual(shown.pendingCard, { id: ALIGNMENT_CARD, kind: 'alignment', shownRev: 10 });
 
@@ -290,7 +339,7 @@ test('show 事件只在 id 匹配且结构满足当前卡片类型时记录 show
 });
 
 test('answered 只认匹配 id 与 shownRev 的真实回答（AC5）', () => {
-  const submitted = fold([SKILL_USER_MESSAGE, gateCall('begin', 'call-begin', { topic: 'gate' })], blankState());
+  const submitted = fold([ACTIVATE, gateCall('begin', 'call-begin', { topic: 'gate' })], blankState());
   // 尚未 show：没有 shownRev，任何回答都不推进
   assert.ok(Object.is(foldState(submitted, answered(ALIGNMENT_CARD, 10, { q1: 'a' })), submitted));
 
@@ -403,8 +452,8 @@ test('取消卡 pass 取消工作流，revise 保持当前阶段', () => {
   assert.equal(kept.phase, 'requirements_draft');
   assert.equal(kept.pendingCard, null);
 
-  // 取消后重新加载技能开启新工作流
-  const reactivated = foldState(cancelled, SKILL_USER_MESSAGE);
+  // 取消后重新打开开关开启新工作流
+  const reactivated = foldState(cancelled, ACTIVATE);
   assert.equal(reactivated.active, true);
   assert.equal(reactivated.phase, 'alignment');
   assert.equal(reactivated.workflowSeq, 2);
@@ -412,7 +461,7 @@ test('取消卡 pass 取消工作流，revise 保持当前阶段', () => {
 });
 
 test('完整流程：对齐 → 需求确认 → 设计确认 → 完成', () => {
-  const activated = foldState(blankState(), SKILL_USER_MESSAGE);
+  const activated = foldState(blankState(), ACTIVATE);
   assert.equal(activated.phase, 'alignment');
   const alignmentShown = alignmentCardShown();
   assert.equal(alignmentShown.phase, 'alignment');
@@ -431,7 +480,8 @@ test('完整流程：对齐 → 需求确认 → 设计确认 → 完成', () =>
 
 test('describePhase 给出阶段名称、允许范围与下一步（并提示待确认卡）', () => {
   assert.equal(describePhase(blankState()).label, '未激活');
-  const activated = foldState(blankState(), SKILL_USER_MESSAGE);
+  assert.ok(describePhase(blankState()).next.includes('/workflow-gate on'));
+  const activated = foldState(blankState(), ACTIVATE);
   assert.equal(describePhase(activated).phase, 'alignment');
   assert.ok(describePhase(activated).next.includes('workflow_gate begin'));
   assert.ok(describePhase(activated).allowed.includes('只读'));
@@ -481,8 +531,22 @@ test('validateCardStructure 校验各卡片类型的参数要求', () => {
 });
 
 test('卡片 ID 总长不超过 64 且包含 workflowSeq 与 cardSeq', () => {
-  const activated = { ...foldState(blankState(), SKILL_USER_MESSAGE), workflowSeq: 123456789 };
+  const activated = { ...foldState(blankState(), ACTIVATE), workflowSeq: 123456789 };
   const begun = applyAction(activated, { action: 'begin', topic: 'gate' }, 'call-begin');
   assert.ok(begun.pendingCard.id.length <= 64);
   assert.ok(begun.pendingCard.id.startsWith('ewf-123456789-alignment-1'));
+});
+
+test('gateView 提供客户端开关所需的纯 JSON 视图', () => {
+  const blank = gateView(blankState());
+  assert.deepEqual(blank, { active: false, phase: 'inactive', phaseLabel: '未激活', skillLoaded: false });
+  assert.deepEqual(parseGateView(blank), blank);
+  const active = gateView(foldState(blankState(), ACTIVATE));
+  assert.equal(active.active, true);
+  assert.equal(active.phase, 'alignment');
+  assert.equal(active.skillLoaded, false);
+  assert.throws(() => parseGateView(null));
+  assert.throws(() => parseGateView({ ...blank, active: 'yes' }));
+  assert.throws(() => parseGateView({ ...blank, phase: 'unknown' }));
+  assert.throws(() => parseGateView({ ...blank, skillLoaded: 1 }));
 });

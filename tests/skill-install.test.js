@@ -111,6 +111,13 @@ function createFakeCtx(warnings) {
         register(definition) { definitions.push(definition); return () => {}; },
         guard() { return () => {}; },
       },
+      commands: {
+        register(definition) { definitions.push(definition); return () => {}; },
+      },
+      skills: {
+        async get() { return undefined; },
+      },
+      on() { return () => {}; },
       effect(fn) { const dispose = fn(); if (typeof dispose === 'function') dispose(); },
     },
     definitions,
@@ -130,7 +137,7 @@ test('apply 检测到技能缺失时自动安装，且继续注册投影/工具/
     const target = path.join(root, 'dsh', 'skills', 'engineering-workflow', 'SKILL.md');
     assert.equal(fs.existsSync(target), true);
     assert.equal(fs.readFileSync(target, 'utf8'), fs.readFileSync(bundledSkillPath(), 'utf8'));
-    assert.equal(definitions.length, 2);
+    assert.equal(definitions.length, 3);
     assert.equal(warnings.length, 0);
   } finally {
     if (savedDsh === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = savedDsh;
@@ -152,7 +159,7 @@ test('apply 自动安装技能失败只记录警告，不阻断插件注册', as
     const warnings = [];
     const { ctx, definitions } = createFakeCtx(warnings);
     await apply(ctx);
-    assert.equal(definitions.length, 2);
+    assert.equal(definitions.length, 3);
     assert.equal(warnings.length, 1);
     assert.match(String(warnings[0][0]), /unable to install bundled engineering-workflow skill/);
   } finally {

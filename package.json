@@ -1,16 +1,18 @@
 {
   "name": "dsh-engineering-workflow-gate",
-  "version": "0.1.0",
-  "description": "Engineering workflow confirmation gate for DeepSeek Harness: session projection, workflow_gate tool, tool guard, and bundled engineering-workflow skill auto-install.",
+  "version": "0.2.0",
+  "description": "Engineering workflow confirmation gate for DeepSeek Harness: session UI switch, forced skill load, session projection, workflow_gate tool, tool guard, and bundled engineering-workflow skill auto-install.",
   "type": "module",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "client.js",
     "lib",
     "tests",
     "skill",
@@ -25,6 +27,14 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-locale"
+      ]
     }
   },
   "engines": {

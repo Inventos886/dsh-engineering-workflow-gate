@@ -1,0 +1,127 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  createSkillInjector, hasWorkflowSkillMessage, renderWorkflowSkillContent, userRequestedWorkflowSkill,
+} from '../lib/skill-inject.js';
+
+const SKILL = {
+  name: 'engineering-workflow',
+  provider: 'test-provider',
+  resourceBase: { kind: 'directory', path: '/root/.dsh/skills/engineering-workflow' },
+  content: '# 工程化工作流\n正文',
+};
+const signal = new AbortController().signal;
+
+function makeInjector(overrides = {}) {
+  const calls = { next: 0, load: 0, warnings: [] };
+  const readState = overrides.readState ?? (() => ({ active: true, phase: 'alignment', skillLoaded: false }));
+  const loadSkill = overrides.loadSkill ?? (async () => SKILL);
+  const injector = createSkillInjector({
+    readState,
+    loadSkill: async input => { calls.load += 1; return loadSkill(input); },
+    logger: { warn: (...args) => calls.warnings.push(args) },
+  });
+  const run = async (payload = {}, base = { kind: 'enter', messages: [] }) => {
+    const decision = await injector(
+      { agent: { session: { header: { cwd: '/ws' } } }, messages: [], signal, ...payload },
+      async () => { calls.next += 1; return base; },
+    );
+    return { decision, calls };
+  };
+  return { run, calls };
+}
+
+test('renderWorkflowSkillContent 与 DSH 技能消息格式一致', () => {
+  const text = renderWorkflowSkillContent(SKILL);
+  assert.ok(text.startsWith('<skill_content name="engineering-workflow">\n<skill_resources>\n'));
+  assert.ok(text.includes('Base directory for this skill: /root/.dsh/skills/engineering-workflow'));
+  assert.ok(text.includes('<skill_instructions>\n# 工程化工作流\n正文\n</skill_instructions>'));
+  const plain = renderWorkflowSkillContent({ name: 'engineering-workflow', provider: 'p', content: 'x' });
+  assert.ok(plain.includes('Resources for this skill are managed by provider "p".'));
+  const url = renderWorkflowSkillContent({ name: 'engineering-workflow', provider: 'p', resourceBase: { kind: 'url', url: 'https://example.test/s' }, content: 'x' });
+  assert.ok(url.includes('Base URL for this skill: https://example.test/s'));
+  const opaque = renderWorkflowSkillContent({ name: 'engineering-workflow', provider: 'p', resourceBase: { kind: 'opaque', description: 'managed' }, content: 'x' });
+  assert.ok(opaque.includes('Resources for this skill: managed'));
+  const escaped = renderWorkflowSkillContent({ name: 'a"b', provider: 'p&q', resourceBase: { kind: 'directory', path: '/a<b' }, content: 'c' });
+  assert.ok(escaped.includes('<skill_content name="a&quot;b">'));
+  assert.ok(escaped.includes('/a&lt;b'));
+});
+
+test('开关打开且未加载时注入一条技能消息，保留已有消息顺序', async () => {
+  const existing = { source: { kind: 'user' }, content: [{ type: 'text', text: '开始' }] };
+  const { run, calls } = makeInjector({
+    loadSkill: async input => { assert.equal(input.session.header.cwd, '/ws'); return SKILL; },
+  });
+  const { decision } = await run({ messages: [existing] }, { kind: 'enter', messages: [existing] });
+  assert.equal(calls.next, 1);
+  assert.equal(calls.load, 1);
+  assert.equal(decision.kind, 'enter');
+  assert.equal(decision.messages.length, 2);
+  assert.equal(decision.messages[0], existing);
+  const injected = decision.messages[1];
+  assert.equal(injected.role, 'user');
+  assert.deepEqual(injected.source, { kind: 'skill-invocation', name: 'engineering-workflow', form: 'instructions' });
+  assert.ok(injected.content[0].text.includes('# 工程化工作流'));
+});
+
+test('开关未打开、技能已加载或阶段不在受控阶段时不注入', async () => {
+  for (const state of [
+    { active: false, phase: 'inactive', skillLoaded: false },
+    { active: true, phase: 'alignment', skillLoaded: true },
+    { active: true, phase: 'design_confirmed', skillLoaded: false },
+    { active: true, phase: 'completed', skillLoaded: false },
+  ]) {
+    const { run, calls } = makeInjector({ readState: () => state });
+    const { decision } = await run();
+    assert.deepEqual(decision.messages, []);
+    assert.equal(calls.load, 0);
+  }
+});
+
+test('已有技能加载消息、用户手势或拒绝决策时不重复注入', async () => {
+  const existingSkill = await (await makeInjector()).run();
+  const skillMessage = existingSkill.decision.messages[0];
+  const cases = [
+    { payload: {}, base: { kind: 'enter', messages: [skillMessage] } },
+    { payload: { messages: [skillMessage] }, base: { kind: 'enter', messages: [skillMessage] } },
+    { payload: { messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: '请按 /engineering-workflow 执行' }] }] }, base: { kind: 'enter', messages: [] } },
+    { payload: {}, base: { kind: 'reject', reason: 'nope' } },
+  ];
+  for (const { payload, base } of cases) {
+    const { run, calls } = makeInjector();
+    const { decision } = await run(payload, base);
+    assert.equal(calls.load, 0);
+    if (base.kind === 'reject') assert.deepEqual(decision, base);
+    else if (payload.messages?.[0]?.source?.kind === 'user') assert.deepEqual(decision.messages, []);
+    else assert.deepEqual(decision.messages, base.messages);
+  }
+});
+
+test('技能不可用或状态读取失败时跳过注入并记录警告', async () => {
+  const missing = makeInjector({ loadSkill: async () => undefined });
+  const { decision } = await missing.run();
+  assert.deepEqual(decision.messages, []);
+  assert.equal(missing.calls.load, 1);
+  assert.ok(missing.calls.warnings.length > 0);
+
+  const broken = makeInjector({ loadSkill: async () => { throw new Error('load failed'); } });
+  const failed = await broken.run();
+  assert.deepEqual(failed.decision.messages, []);
+  assert.ok(broken.calls.warnings.length > 0);
+
+  const noState = makeInjector({ readState: () => { throw new Error('projection missing'); } });
+  const unread = await noState.run();
+  assert.deepEqual(unread.decision.messages, []);
+  assert.equal(noState.calls.load, 0);
+  assert.ok(noState.calls.warnings.length > 0);
+});
+
+test('消息检测辅助函数只认 engineering-workflow', () => {
+  assert.equal(hasWorkflowSkillMessage([{ source: { kind: 'skill-invocation', name: 'engineering-workflow' } }]), true);
+  assert.equal(hasWorkflowSkillMessage([{ source: { kind: 'skill-invocation', name: 'other' } }]), false);
+  assert.equal(hasWorkflowSkillMessage(null), false);
+  assert.equal(userRequestedWorkflowSkill([{ source: { kind: 'user' }, content: [{ type: 'text', text: '/engineering-workflow' }] }]), true);
+  assert.equal(userRequestedWorkflowSkill([{ source: { kind: 'user' }, content: [{ type: 'text', text: '/engineering-workflow-x' }] }]), false);
+  assert.equal(userRequestedWorkflowSkill([{ source: { kind: 'skill-invocation' }, content: [{ type: 'text', text: '/engineering-workflow' }] }]), false);
+});

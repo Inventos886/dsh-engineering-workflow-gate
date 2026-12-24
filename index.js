@@ -2,13 +2,36 @@
 // 只依赖 node: 内置模块与插件自身文件；不导入任何 DSH 内部包。
 
 import {
-  ACTIONS, GATE_TOOL_NAME, PROJECTION_KEY, STATE_VERSION, blankState, describePhase, foldState, parseState,
+  ACTIONS, GATE_COMMAND_NAME, GATE_TOOL_NAME, PROJECTION_KEY, STATE_VERSION, WORKFLOW_SKILL_NAME,
+  blankState, describePhase, foldState, gateView, parseGateView, parseState,
 } from './lib/state.js';
 import { evaluateGuard } from './lib/guard.js';
 import { ensureWorkflowSkill } from './lib/skill-install.js';
+import { createSkillInjector } from './lib/skill-inject.js';
+import { resolveCwd } from './lib/paths.js';
 
 export const name = 'engineering-workflow-gate';
-export const inject = ['tools', 'sessionProjections'];
+export const inject = ['tools', 'sessionProjections', 'commands', 'skills'];
+
+/** 解析 /workflow-gate 的原始输入，只接受 on / off。 */
+export function parseGateCommand(rawInput) {
+  const value = typeof rawInput === 'string' ? rawInput.trim().toLowerCase() : '';
+  if (value === 'on') return 'on';
+  if (value === 'off') return 'off';
+  return null;
+}
+
+/** /workflow-gate 命令结果：开关状态本身由 command/run 事件折叠进投影。 */
+export function gateCommandResult(rawInput) {
+  const value = parseGateCommand(rawInput);
+  if (value === 'on') {
+    return { kind: 'success', text: '工程化工作流门禁已开启：将强制加载 engineering-workflow 技能并进入需求对齐流程。' };
+  }
+  if (value === 'off') {
+    return { kind: 'success', text: '工程化工作流门禁已关闭：只放开门禁，不剪裁已加载的 engineering-workflow 技能内容。' };
+  }
+  return { kind: 'error', text: '用法：/workflow-gate on 或 /workflow-gate off' };
+}
 
 function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -113,7 +136,7 @@ export function instructionsFor(kind, cardId) {
 function statusMessage(state) {
   const info = describePhase(state);
   if (state.active !== true) {
-    return `门禁未激活（phase=${state.phase}）：加载 engineering-workflow 技能后自动激活。`;
+    return `门禁未激活（phase=${state.phase}）：打开会话界面上的“工程化工作流”开关（或执行 /workflow-gate on）后激活。`;
   }
   const pending = state.pendingCard;
   if (pending !== null) {
@@ -147,7 +170,7 @@ function resultFor(state, action) {
     return {
       ...base,
       askUser: null,
-      instructions: ['工作流已完成（phase=completed），门禁关闭；如需开始新工作流，请重新加载 engineering-workflow 技能。'],
+      instructions: ['工作流已完成（phase=completed），门禁关闭；如需开始新工作流，请重新打开会话界面上的“工程化工作流”开关。'],
       message: '工作流已完成，全部工具放行。',
     };
   }
@@ -174,7 +197,7 @@ export function workflowGateTool(readState) {
   return {
     name: GATE_TOOL_NAME,
     resident: true,
-    description: 'Engineering workflow confirmation gate. 维护本会话的 engineering-workflow 阶段（alignment → requirements_draft → requirements_confirmed → design_confirmed → completed/cancelled）。加载 engineering-workflow 技能后门禁自动激活到 alignment；需求对齐与两次确认（需求规格、设计/实现）必须由用户对返回的问题卡真实回答才推进。用法：1) begin：传 topic（1-48 位字母/数字/中文/._-，决定工作流文档目录 .engineering-workflow/<topic>/）申请需求对齐卡 ID，返回 ask_user 填写要求；2) 用 ask_user 发送返回的 askUser 模板（id 必须是返回的卡片 ID）并等待用户回答；3) 完成需求规格后 request_requirements_confirm；4) 完成设计/实现说明后 request_design_confirm；5) 两次确认通过（design_confirmed）后可落地实施，完成后 finish；需要用户明确同意时 request_cancel；status 查询当前阶段与待确认卡。工具本身不推进阶段；被守卫拒绝时按拒绝原因补对应节点，不要绕过。',
+    description: 'Engineering workflow confirmation gate. 维护本会话的 engineering-workflow 阶段（alignment → requirements_draft → requirements_confirmed → design_confirmed → completed/cancelled）。打开会话界面上的“工程化工作流”开关（或执行 /workflow-gate on）后门禁激活到 alignment 并强制加载 engineering-workflow 技能（已加载过则不重复加载）；关闭开关只放开门禁。需求对齐与两次确认（需求规格、设计/实现）必须由用户对返回的问题卡真实回答才推进。用法：1) begin：传 topic（1-48 位字母/数字/中文/._-，决定工作流文档目录 .engineering-workflow/<topic>/）申请需求对齐卡 ID，返回 ask_user 填写要求；2) 用 ask_user 发送返回的 askUser 模板（id 必须是返回的卡片 ID）并等待用户回答；3) 完成需求规格后 request_requirements_confirm；4) 完成设计/实现说明后 request_design_confirm；5) 两次确认通过（design_confirmed）后可落地实施，完成后 finish；需要用户明确同意时 request_cancel；status 查询当前阶段与待确认卡。工具本身不推进阶段；被守卫拒绝时按拒绝原因补对应节点，不要绕过。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -227,9 +250,23 @@ export async function apply(ctx) {
     stateSchema: { parse: parseState },
     init: () => blankState(),
     apply: foldState,
+    wire: { viewSchema: { parse: parseGateView }, view: gateView, summary: false },
   });
   ctx.effect(() => () => projection.dispose(), 'engineering-workflow-gate: projection');
   const readState = session => projection.stateOf(session);
   ctx.effect(() => ctx.tools.register(workflowGateTool(readState)), 'engineering-workflow-gate: tool');
   ctx.effect(() => ctx.tools.guard(exec => evaluateGuard(exec, readState)), 'engineering-workflow-gate: guard');
+  ctx.effect(() => ctx.commands.register({
+    name: GATE_COMMAND_NAME,
+    description: '打开或关闭工程化工作流门禁（界面开关的宿主操作）',
+    input: { hint: 'on | off' },
+    handler: ({ rawInput }) => gateCommandResult(rawInput),
+  }), 'engineering-workflow-gate: command');
+  const injectSkill = createSkillInjector({
+    readState,
+    // Web 中本地技能提供者挂在预设（agent）作用域，必须带 scope: agent 才能看到用户的 engineering-workflow 技能。
+    loadSkill: ({ agent, session, signal }) => ctx.skills.get(WORKFLOW_SKILL_NAME, { scope: agent, cwd: resolveCwd(session), signal }),
+    logger: ctx.logger,
+  });
+  ctx.effect(() => ctx.on('agent/pre-step', injectSkill), 'engineering-workflow-gate: skill-inject');
 }
