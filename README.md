@@ -4,6 +4,11 @@ DeepSeek Harness（DSH）本地插件：为 `engineering-workflow` 技能加上�
 
 打开会话界面上的开关后，门禁激活、强制加载 `engineering-workflow` 技能（已加载过则不重复加载）并跟踪会话阶段；关闭开关只放开门禁，不剪裁已经加载的技能内容。需求对齐、需求规格确认、设计/实现方案确认三个节点必须通过提问卡得到用户真实回答才会推进；确认通过前，写入源码或越界文件、派发子代理与团队任务会被工具守卫拒绝。模型不能自行关闭工作流开关：`finish` 只把阶段标记为 `completed`，开关保持开启，由用户手动关闭。进入每个阶段时会自动注入一条简短的阶段上下文，说明当前阶段、允许范围与下一步。环境没有 Deep PTC 问题卡 `ask_user` 时自动降级到 DSH 原生 `ask_user_question`。维护说明（目录结构、内部契约、测试命令与已知坑）见 [AGENTS.md](AGENTS.md)。
 
+## 版本与兼容性
+
+- 插件版本：`0.2.1`
+- 适用的 DeepSeek Harness 版本：`0.3.0-rc5`
+
 ## 安装
 
 由主代理/用户在 DSH 会话中把源码目录作为 bundle 安装到 web profile（不要手工编辑 profile 的 `package.json` 或 `cordis.patch.yml`）：
