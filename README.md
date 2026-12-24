@@ -6,7 +6,7 @@ DeepSeek Harness（DSH）本地插件：为 `engineering-workflow` 技能加上�
 
 ## 版本与兼容性
 
-- 插件版本：`0.2.1`
+- 插件版本：`0.2.2`
 - 适用的 DeepSeek Harness 版本：`0.3.0-rc5`
 
 ## 安装

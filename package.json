@@ -1,6 +1,6 @@
 {
   "name": "dsh-engineering-workflow-gate",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Engineering workflow confirmation gate for DeepSeek Harness: session UI switch, forced skill load, session projection, workflow_gate tool, tool guard, and bundled engineering-workflow skill auto-install.",
   "type": "module",
   "main": "index.js",
