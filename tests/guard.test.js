@@ -8,9 +8,9 @@ const CWD = '/workspace/project';
 const TOPIC = 'gate';
 const WORKFLOW_DIR = `${CWD}/.engineering-workflow/${TOPIC}`;
 
-const SKILL_USER_MESSAGE = {
-  type: 'user/message',
-  data: { role: 'user', content: [], source: { kind: 'skill-invocation', name: 'engineering-workflow', form: 'instructions' } },
+const ACTIVATE = {
+  type: 'command/run',
+  data: { commandId: 'cmd-on', name: 'workflow-gate', args: ' on', source: { kind: 'user' } },
 };
 const toolCall = (name, callId, args) => ({ type: 'tool/call', data: { callId, name, arguments: JSON.stringify(args) } });
 const gateCall = (action, callId, extra = {}) => toolCall('workflow_gate', callId, { action, ...extra });
@@ -37,9 +37,9 @@ const cancelBody = () => ({
   questions: [{ id: 'decision', prompt: '是否确认取消？', type: 'single', options: [{ value: 'pass', label: '确认取消工作流' }, { value: 'revise', label: '继续当前工作流' }], recommended: 'revise' }],
 });
 
-function activatedState() { return foldState(blankState(), SKILL_USER_MESSAGE); }
+function activatedState() { return foldState(blankState(), ACTIVATE); }
 function alignmentState() {
-  return fold([SKILL_USER_MESSAGE, gateCall('begin', 'call-begin', { topic: TOPIC }), showCard(ALIGNMENT_CARD, 10, alignmentBody())]);
+  return fold([ACTIVATE, gateCall('begin', 'call-begin', { topic: TOPIC }), showCard(ALIGNMENT_CARD, 10, alignmentBody())]);
 }
 function requirementsDraftState() { return fold([answered(ALIGNMENT_CARD, 10, { q1: 'a' })], alignmentState()); }
 function requirementsShownState() {
@@ -82,7 +82,7 @@ function assertAllowed(state, exec) {
   assert.equal(evaluateGuard(exec, () => state), undefined, `expected ${exec.name} to be allowed`);
 }
 
-test('未加载技能的普通会话不受拦截（AC7）', () => {
+test('未打开开关的普通会话不受拦截（AC7）', () => {
   const state = blankState();
   assertAllowed(state, execOf('write', { file_path: 'src/index.js', content: '' }));
   assertAllowed(state, execOf('edit', { file_path: 'src/index.js', old_string: 'a', new_string: 'b' }));

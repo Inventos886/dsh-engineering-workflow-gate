@@ -1,8 +1,8 @@
 # dsh-engineering-workflow-gate
 
-DeepSeek Harness（DSH）本地插件：为 `engineering-workflow` 技能加上工具级强制确认门禁。
+DeepSeek Harness（DSH）本地插件：为 `engineering-workflow` 技能加上工具级强制确认门禁；门禁由会话界面上的「工程化工作流」开关触发。
 
-加载 `engineering-workflow` 技能后，门禁自动激活并跟踪会话阶段。需求对齐、需求规格确认、设计/实现方案确认三个节点必须通过 `ask_user` 问题卡得到用户真实回答才会推进；确认通过前，写入源码或越界文件、派发子代理与团队任务会被工具守卫拒绝。维护说明（目录结构、内部契约、测试命令与已知坑）见 [AGENTS.md](AGENTS.md)。
+打开会话界面上的开关后，门禁激活、强制加载 `engineering-workflow` 技能（已加载过则不重复加载）并跟踪会话阶段；关闭开关只放开门禁，不剪裁已经加载的技能内容。需求对齐、需求规格确认、设计/实现方案确认三个节点必须通过 `ask_user` 问题卡得到用户真实回答才会推进；确认通过前，写入源码或越界文件、派发子代理与团队任务会被工具守卫拒绝。维护说明（目录结构、内部契约、测试命令与已知坑）见 [AGENTS.md](AGENTS.md)。
 
 ## 安装
 
@@ -12,7 +12,7 @@ DeepSeek Harness（DSH）本地插件：为 `engineering-workflow` 技能加上�
 plugin_manager({ action: 'install_bundle', target: '/home/dsh/engineering-workflow-gate' })
 ```
 
-安装结果 `application` 应为 `applied` 且插件启用。安装后对新会话生效；安装前已加载过 `engineering-workflow` 的会话会在投影折叠时被激活到 `alignment`（属预期行为，验证建议使用新会话）。
+安装结果 `application` 应为 `applied` 且插件启用。开关状态记录在会话日志中，安装后对会话生效；旧会话需要重新打开界面开关（或执行 `/workflow-gate on`）。
 
 ### 自动安装 `engineering-workflow` 技能
 
@@ -23,14 +23,16 @@ plugin_manager({ action: 'install_bundle', target: '/home/dsh/engineering-workfl
 - 全部不存在时，把内附的 `skill/SKILL.md` 写入 `$DSH_HOME/skills/engineering-workflow/SKILL.md`，无需手工复制。
 - 安装失败只记录警告，不阻断插件启用；可在 DSH 日志中查看原因。
 
-## 使用（模型侧）
+## 使用（界面与模型侧）
 
-1. 加载 `engineering-workflow` 技能 → 门禁自动激活到 `alignment`。
+1. 在会话输入区下方的「工程化工作流」行打开开关（也可执行 `/workflow-gate on`）→ 门禁激活到 `alignment`，下一步强制加载 `engineering-workflow` 技能；本会话已加载过技能时不再重复加载。
 2. 调用 `workflow_gate` `{ action: 'begin', topic: '<主题>' }`：`topic` 为 1–48 位字母/数字/中文/`._-`，对应工作流文档目录 `.engineering-workflow/<topic>/`。返回对齐卡 ID 与 `askUser` 填写要求。
 3. 用 `ask_user` 发送返回的 `askUser` 模板（`id` 必须是返回的卡片 ID；对齐卡每题至少 2 个可选项并给出 `recommended`），等待用户回答 → 回答到齐后阶段自动进入 `requirements_draft`。
 4. 写需求规格说明（仅允许 `.engineering-workflow/<topic>/` 内非 `design-` 开头文件）→ 调用 `workflow_gate` `{ action: 'request_requirements_confirm' }`，用 `ask_user` 发送返回的确认卡模板（`decision` 单选：`pass` 确认通过 / `revise` 需要修改，推荐 `pass`）。用户选 `pass` → `requirements_confirmed`；选 `revise` → 退回 `requirements_draft`，需重新申请新卡。
 5. 写设计/实现说明（允许工作流文档目录内文件）→ 调用 `workflow_gate` `{ action: 'request_design_confirm' }` 并发送确认卡。`pass` → `design_confirmed`（全部放行，可落地实施）；`revise` → 退回 `requirements_confirmed`。
 6. 完成后调用 `workflow_gate` `{ action: 'finish' }` 关闭门禁；用户明确同意取消时用 `{ action: 'request_cancel' }` 并发送取消卡（`pass` 取消工作流 / `revise` 继续当前工作流，推荐 `revise`）。`status` 可随时查询阶段与待确认卡。
+
+关闭界面开关（或执行 `/workflow-gate off`）会立即解除门禁并回到 `inactive`；已经注入到会话历史的技能内容保持原样，不会被删除或裁剪。重新打开开关会开启一个新的工作流（`workflowSeq + 1`），技能已加载过则只激活门禁、不重复注入。
 
 阶段与写入范围：
 
@@ -39,7 +41,7 @@ plugin_manager({ action: 'install_bundle', target: '/home/dsh/engineering-workfl
 | `alignment` | 不允许任何写入 | 拒绝 |
 | `requirements_draft` | `.engineering-workflow/<topic>/` 内非 `design-` 开头文件 | 拒绝 |
 | `requirements_confirmed` | `.engineering-workflow/<topic>/` 内任意文件 | 拒绝 |
-| `design_confirmed` / `completed` / `cancelled` | 全部放行 | 放行 |
+| `design_confirmed` / `completed` / `cancelled` / `inactive`（开关关闭） | 全部放行 | 放行 |
 
 被守卫拒绝时，返回的 `reason` 写明当前阶段、被禁止的动作、允许范围和应完成的下一步；按提示补对应节点即可，不要尝试绕过。
 
@@ -48,7 +50,8 @@ plugin_manager({ action: 'install_bundle', target: '/home/dsh/engineering-workfl
 - 按用户选择 `tools-only`：`bash` 与 `run_code` 内的直接文件访问不被拦截，可作为绕过路径。守卫只拦截 `write`、`edit`、`apply_patch`、`subagent`、`subagent_fork`、`team_task_create`、`team_task_update`，并校验阶段卡的 `ask_user` 参数。
 - 门禁依赖 Deep PTC 的问题卡记录（`plugin:dsh-deep-ptc-mode/cards`，版本 2、`show`/`phase answered` 结构）；Deep PTC 升级改变格式或缺少 Deep PTC 问题卡时阶段无法推进，需要适配。
 - 门禁只对 DSH 生效；其他 harness 使用同一技能文档时仍为文档级约束。
-- 子代理会话按会话独立投影：确认前 `subagent` / `subagent_fork` 已被拦截；确认后派发全部放行（新子会话未加载技能，不激活门禁）。
+- 子代理会话按会话独立投影：确认前 `subagent` / `subagent_fork` 已被拦截；确认后派发全部放行（子会话未打开开关时不受门禁约束）。
+- 界面开关只提供在 Web 客户端（`client.js`，注册在 `conversation.composer.dock`）；无 Web 界面的环境可用 `/workflow-gate on|off` 命令切换。
 
 ## 测试
 

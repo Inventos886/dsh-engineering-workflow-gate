@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { apply, inject, name } from '../index.js';
+import { apply, gateCommandResult, inject, name } from '../index.js';
 import { blankState, foldState } from '../lib/state.js';
 
 const ROOT = '/workspace/project';
@@ -12,6 +12,11 @@ const SKILL_USER_MESSAGE = {
   type: 'user/message',
   data: { role: 'user', content: [], source: { kind: 'skill-invocation', name: 'engineering-workflow', form: 'instructions' } },
 };
+const switchEvent = value => ({
+  type: 'command/run',
+  data: { commandId: `cmd-${value}`, name: 'workflow-gate', args: ` ${value}`, source: { kind: 'user' } },
+});
+const ACTIVATE = switchEvent('on');
 const toolCall = (name, callId, args) => ({ type: 'tool/call', data: { callId, name, arguments: JSON.stringify(args) } });
 const ledger = data => ({ type: 'plugin:dsh-deep-ptc-mode/cards', data: { v: 2, ...data } });
 const showCard = (id, rev, body) => ledger({ op: 'show', id, rev, turn: 1, body });
@@ -33,7 +38,11 @@ const confirmBody = () => ({
 // 假 ctx：记录投影注册、工具注册、守卫注册与 effect，并提供假的投影句柄按 session 读写状态。
 function createHarness() {
   const states = new Map();
-  const registered = { definitions: [], tools: [], guards: [], effects: [], disposed: 0, unregisteredTools: 0, removedGuards: 0 };
+  const registered = {
+    definitions: [], tools: [], guards: [], commands: [], preSteps: [], effects: [],
+    disposed: 0, unregisteredTools: 0, removedGuards: 0, unregisteredCommands: 0, removedPreSteps: 0,
+    skillLookups: [], warnings: [],
+  };
 
   const handle = {
     stateOf(session) {
@@ -62,6 +71,27 @@ function createHarness() {
         registered.guards.push(guard);
         return () => { registered.removedGuards += 1; };
       },
+    },
+    commands: {
+      register(definition) {
+        registered.commands.push(definition);
+        return () => { registered.unregisteredCommands += 1; };
+      },
+    },
+    skills: {
+      async get(name, options) {
+        registered.skillLookups.push({ name, options });
+        return registered.skill;
+      },
+    },
+    on(event, handler) {
+      if (event !== 'agent/pre-step') return () => {};
+      registered.preSteps.push(handler);
+      return () => { registered.removedPreSteps += 1; };
+    },
+    logger: {
+      info() {},
+      warn(...args) { registered.warnings.push(args); },
     },
     effect(callback, label) {
       const disposer = callback();
@@ -110,18 +140,21 @@ async function callGate(harness, action, callId, extra = {}, session = SESSION) 
 test('apply 注册投影、workflow_gate 工具与守卫，并在释放时调用 disposer', async () => {
   const harness = createHarness();
   assert.equal(name, 'engineering-workflow-gate');
-  assert.deepEqual(inject, ['tools', 'sessionProjections']);
+  assert.deepEqual(inject, ['tools', 'sessionProjections', 'commands', 'skills']);
   await apply(harness.ctx);
 
   assert.equal(harness.registered.definitions.length, 1);
   const definition = harness.definition();
   assert.equal(definition.key, 'engineeringWorkflowGate');
-  assert.equal(definition.stateVersion, 1);
+  assert.equal(definition.stateVersion, 2);
   assert.equal(typeof definition.stateSchema.parse, 'function');
   assert.equal(definition.apply, foldState);
+  assert.equal(typeof definition.wire.viewSchema.parse, 'function');
+  assert.equal(typeof definition.wire.view, 'function');
+  assert.equal(definition.wire.summary, false);
   assert.deepEqual(definition.init(SESSION.header, 0), blankState());
   assert.deepEqual(definition.stateSchema.parse(blankState()), blankState());
-  assert.throws(() => definition.stateSchema.parse({ v: 2 }));
+  assert.throws(() => definition.stateSchema.parse({ v: 1 }));
   assert.throws(() => definition.stateSchema.parse(null));
 
   assert.equal(harness.registered.tools.length, 1);
@@ -136,11 +169,17 @@ test('apply 注册投影、workflow_gate 工具与守卫，并在释放时调用
 
   assert.equal(harness.registered.guards.length, 1);
   assert.equal(typeof harness.guard(), 'function');
+  assert.equal(harness.registered.commands.length, 1);
+  assert.equal(harness.registered.commands[0].name, 'workflow-gate');
+  assert.equal(typeof harness.registered.commands[0].handler, 'function');
+  assert.equal(harness.registered.preSteps.length, 1);
 
   assert.deepEqual(harness.registered.effects.map(entry => entry.label), [
     'engineering-workflow-gate: projection',
     'engineering-workflow-gate: tool',
     'engineering-workflow-gate: guard',
+    'engineering-workflow-gate: command',
+    'engineering-workflow-gate: skill-inject',
   ]);
   for (const entry of harness.registered.effects) {
     assert.equal(typeof entry.disposer, 'function');
@@ -149,6 +188,8 @@ test('apply 注册投影、workflow_gate 工具与守卫，并在释放时调用
   assert.equal(harness.registered.disposed, 1);
   assert.equal(harness.registered.unregisteredTools, 1);
   assert.equal(harness.registered.removedGuards, 1);
+  assert.equal(harness.registered.unregisteredCommands, 1);
+  assert.equal(harness.registered.removedPreSteps, 1);
 });
 
 test('workflow_gate status：未激活会话返回 inactive 且不被守卫拦截', async () => {
@@ -174,7 +215,7 @@ test('workflow_gate begin 结合投影折叠返回对齐卡与 ask_user 模板',
   const harness = createHarness();
   await apply(harness.ctx);
   harness.start();
-  harness.feed(SKILL_USER_MESSAGE);
+  harness.feed(ACTIVATE);
 
   const result = await callGate(harness, 'begin', 'call-begin', { topic: 'gate' });
   assert.equal(harness.stateOf().phase, 'alignment');
@@ -198,7 +239,7 @@ test('workflow_gate 拒绝非法动作：错误包含当前阶段、被拒动作
   const harness = createHarness();
   await apply(harness.ctx);
   harness.start();
-  harness.feed(SKILL_USER_MESSAGE);
+  harness.feed(ACTIVATE);
   await callGate(harness, 'begin', 'call-begin', { topic: 'gate' });
 
   const wrong = { action: 'request_requirements_confirm' };
@@ -221,7 +262,7 @@ test('workflow_gate 拒绝非法动作：错误包含当前阶段、被拒动作
   await assert.rejects(() => harness.tool().execute(wrong, execOf('workflow_gate', wrong, 'call-not-logged')), /拒绝动作 request_requirements_confirm/);
 
   // begin 缺少合法 topic
-  harness.feed(SKILL_USER_MESSAGE);
+  harness.feed(ACTIVATE);
   const badBegin = { action: 'begin', topic: 'bad topic' };
   harness.feed(toolCall('workflow_gate', 'call-bad-begin', badBegin));
   await assert.rejects(() => harness.tool().execute(badBegin, execOf('workflow_gate', badBegin, 'call-bad-begin')), /拒绝动作 begin/);
@@ -231,7 +272,7 @@ test('完整工作流经插件：折叠顺序、卡片模板、守卫分派与�
   const harness = createHarness();
   await apply(harness.ctx);
   harness.start();
-  harness.feed(SKILL_USER_MESSAGE);
+  harness.feed(ACTIVATE);
   const guard = harness.guard();
 
   const begun = await callGate(harness, 'begin', 'call-begin', { topic: 'gate' });
@@ -294,7 +335,7 @@ test('完整工作流经插件：折叠顺序、卡片模板、守卫分派与�
   // 持久化后经 stateSchema 恢复仍可继续折叠
   const persisted = JSON.parse(JSON.stringify(harness.stateOf()));
   assert.deepEqual(harness.definition().stateSchema.parse(persisted), harness.stateOf());
-  const reactivated = harness.feed(SKILL_USER_MESSAGE);
+  const reactivated = harness.feed(ACTIVATE);
   assert.equal(reactivated.phase, 'alignment');
   assert.equal(reactivated.workflowSeq, 2);
 });
@@ -303,7 +344,7 @@ test('PTC 子调用事件按 subCallId 折叠并驱动工具执行', async () =>
   const harness = createHarness();
   await apply(harness.ctx);
   harness.start();
-  harness.feed(SKILL_USER_MESSAGE);
+  harness.feed(ACTIVATE);
   const args = { action: 'begin', topic: 'gate' };
   const subCallId = 'call-run:ptc:1';
   harness.feed({ type: 'tool/ptc-dispatch-start', data: { rootCallId: 'call-run', parentCallId: 'call-run', subCallId, name: 'workflow_gate', arguments: args } });
@@ -313,14 +354,14 @@ test('PTC 子调用事件按 subCallId 折叠并驱动工具执行', async () =>
   assert.deepEqual(harness.stateOf().lastAction, { callId: subCallId, action: 'begin' });
 });
 
-test('投影按会话隔离：未加载技能的普通会话不受拦截（AC7）', async () => {
+test('投影按会话隔离：未打开开关的普通会话不受拦截（AC7）', async () => {
   const harness = createHarness();
   await apply(harness.ctx);
   const workflowSession = sessionOf('workflow-session');
   const plainSession = sessionOf('plain-session');
   harness.start(workflowSession);
   harness.start(plainSession);
-  harness.feed(SKILL_USER_MESSAGE, workflowSession);
+  harness.feed(ACTIVATE, workflowSession);
   await callGate(harness, 'begin', 'call-begin', { topic: 'gate' }, workflowSession);
 
   const guard = harness.guard();
@@ -343,7 +384,7 @@ test('注册的守卫通过 readState 读取投影状态并分派各类工具', 
   const harness = createHarness();
   await apply(harness.ctx);
   harness.start();
-  harness.feed(SKILL_USER_MESSAGE);
+  harness.feed(ACTIVATE);
   await callGate(harness, 'begin', 'call-begin', { topic: 'gate' });
   const guard = harness.guard();
 
@@ -368,4 +409,95 @@ test('注册的守卫通过 readState 读取投影状态并分派各类工具', 
   const askDenied = guard(execOf('ask_user', invalidQuestion, 'a2'));
   assert.ok(askDenied.reason.includes('recommended'));
   assert.ok(askDenied.reason.includes(begun));
+});
+
+test('/workflow-gate 命令只接受 on / off 并返回结果文案', async () => {
+  const harness = createHarness();
+  await apply(harness.ctx);
+  const command = harness.registered.commands[0];
+  assert.deepEqual(command.handler({ rawInput: ' on' }), {
+    kind: 'success', text: '工程化工作流门禁已开启：将强制加载 engineering-workflow 技能并进入需求对齐流程。',
+  });
+  assert.equal(command.handler({ rawInput: ' off' }).kind, 'success');
+  assert.equal(command.handler({ rawInput: ' maybe' }).kind, 'error');
+  assert.equal(gateCommandResult('').kind, 'error');
+});
+
+test('开关关闭后守卫放行并保留 skillLoaded 标记，不裁剪已记录内容', async () => {
+  const harness = createHarness();
+  await apply(harness.ctx);
+  harness.start();
+  harness.feed(ACTIVATE);
+  harness.feed(SKILL_USER_MESSAGE);
+  await callGate(harness, 'begin', 'call-begin', { topic: 'gate' });
+  assert.ok(harness.guard()(execOf('write', { file_path: 'src/index.js', content: 'x' }, 'w1'))?.info.code === 'EWF_GATE_DENIED');
+
+  harness.feed(switchEvent('off'));
+  assert.equal(harness.stateOf().active, false);
+  assert.equal(harness.stateOf().phase, 'inactive');
+  assert.equal(harness.stateOf().pendingCard, null);
+  assert.equal(harness.stateOf().skillLoaded, true);
+  assert.equal(harness.guard()(execOf('write', { file_path: 'src/index.js', content: 'x' }, 'w2')), undefined);
+  assert.equal(harness.guard()(execOf('subagent', { description: 'x', prompt: 'y' }, 's2')), undefined);
+});
+
+test('开关打开且技能未加载时，agent/pre-step 注入一次技能内容并记录 skillLoaded', async () => {
+  const harness = createHarness();
+  harness.registered.skill = {
+    name: 'engineering-workflow',
+    provider: 'test',
+    resourceBase: { kind: 'directory', path: '/skills/engineering-workflow' },
+    content: '# skill body',
+  };
+  await apply(harness.ctx);
+  harness.start();
+  const agent = { session: SESSION };
+  const step = messages => harness.registered.preSteps[0](
+    { agent, messages, signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [] }),
+  );
+
+  // 开关未打开：不注入也不查询技能
+  let decision = await step([{ source: { kind: 'user' }, content: [{ type: 'text', text: '你好' }] }]);
+  assert.deepEqual(decision.messages, []);
+  assert.equal(harness.registered.skillLookups.length, 0);
+
+  harness.feed(ACTIVATE);
+  decision = await step([{ source: { kind: 'user' }, content: [{ type: 'text', text: '开始' }] }]);
+  assert.equal(decision.messages.length, 1);
+  const message = decision.messages[0];
+  assert.equal(message.role, 'user');
+  assert.equal(typeof message.id, 'string');
+  assert.deepEqual(message.source, { kind: 'skill-invocation', name: 'engineering-workflow', form: 'instructions' });
+  assert.ok(message.content[0].text.includes('<skill_content name="engineering-workflow">'));
+  assert.ok(message.content[0].text.includes('# skill body'));
+  assert.equal(harness.registered.skillLookups.length, 1);
+  assert.equal(harness.registered.skillLookups[0].name, 'engineering-workflow');
+  assert.equal(harness.registered.skillLookups[0].options.cwd, ROOT);
+  assert.equal(harness.registered.skillLookups[0].options.scope, agent);
+
+  // 注入消息写入会话日志后 skillLoaded = true，后续步骤与后续轮次不再重复加载
+  harness.feed({ type: 'user/message', data: message });
+  assert.equal(harness.stateOf().skillLoaded, true);
+  decision = await step([{ source: { kind: 'user' }, content: [{ type: 'text', text: '下一轮' }] }]);
+  assert.deepEqual(decision.messages, []);
+  assert.equal(harness.registered.skillLookups.length, 1);
+});
+
+test('技能已加载过时打开开关不再重复注入', async () => {
+  const harness = createHarness();
+  harness.registered.skill = { name: 'engineering-workflow', provider: 'test', content: '# skill body' };
+  await apply(harness.ctx);
+  harness.start();
+  harness.feed(SKILL_USER_MESSAGE);
+  harness.feed(ACTIVATE);
+  assert.equal(harness.stateOf().active, true);
+  assert.equal(harness.stateOf().skillLoaded, true);
+
+  const decision = await harness.registered.preSteps[0](
+    { agent: { session: SESSION }, messages: [], signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [] }),
+  );
+  assert.deepEqual(decision.messages, []);
+  assert.equal(harness.registered.skillLookups.length, 0);
 });
