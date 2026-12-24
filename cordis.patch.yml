@@ -1,0 +1,4 @@
+# 安装后向 web profile 插入 engineering-workflow 门禁插件。
+- insert:
+    - id: engineering-workflow-gate
+      name: dsh-engineering-workflow-gate
