@@ -61,7 +61,7 @@ function createFakeContext() {
   return { ctx, calls };
 }
 
-test('client bundle 声明插件、注册会话输入区开关并接入 /workflow-gate 命令', async () => {
+test('client bundle 声明插件、注册新会话选项区与会话输入区开关并接入 /workflow-gate 命令', async () => {
   const config = loadClientBundle();
   assert.equal(config.id, 'dsh-engineering-workflow-gate');
   const { react, reset } = createFakeReact();
@@ -74,7 +74,7 @@ test('client bundle 声明插件、注册会话输入区开关并接入 /workflo
   plugin.apply(ctx);
   assert.equal(calls.locale.ns, 'engineering-workflow-gate');
   assert.deepEqual(Object.keys(calls.locale.catalog.zh).sort(), Object.keys(calls.locale.catalog.en).sort());
-  assert.equal(calls.slots.length, 2);
+  assert.equal(calls.slots.length, 3);
   const commandRowSlot = calls.slots.find(slot => slot.definition.name === 'conversation.chat.commandview');
   assert.ok(commandRowSlot);
   assert.equal(commandRowSlot.definition.key, 'workflow-gate');
@@ -94,6 +94,12 @@ test('client bundle 声明插件、注册会话输入区开关并接入 /workflo
   assert.equal(definition.id, 'engineering-workflow-gate');
   assert.equal(definition.order, 90);
   assert.equal(definition.locale, 'engineering-workflow-gate');
+  const heroDefinition = calls.slots.find(slot => slot.definition.name === 'conversation.hero.options');
+  assert.ok(heroDefinition, '新会话 hero 选项区必须注册工程化工作流开关');
+  assert.equal(heroDefinition.definition.id, 'engineering-workflow-gate');
+  assert.equal(heroDefinition.definition.order, 90);
+  assert.equal(heroDefinition.definition.locale, 'engineering-workflow-gate');
+  assert.equal(heroDefinition.component, component);
 
   const injected = definition.inject();
   const props = {
