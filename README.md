@@ -6,7 +6,7 @@ DeepSeek Harness（DSH）本地插件：为 `engineering-workflow` 技能加上�
 
 ## 版本与兼容性
 
-- 插件版本：`0.2.1`
+- 插件版本：`0.2.2`
 - 适用的 DeepSeek Harness 版本：`0.3.0-rc5`
 
 ## 安装
@@ -30,7 +30,7 @@ plugin_manager({ action: 'install_bundle', target: '/home/dsh/engineering-workfl
 
 ## 使用（界面与模型侧）
 
-1. 在会话输入区下方的「工程化工作流」行打开开关（也可执行 `/workflow-gate on`）→ 门禁激活到 `alignment`，下一步强制加载 `engineering-workflow` 技能；本会话已加载过技能时不再重复加载。
+1. 在新会话页的选项行或会话输入区下方的「工程化工作流」行打开开关（也可执行 `/workflow-gate on`）→ 门禁激活到 `alignment`，下一步强制加载 `engineering-workflow` 技能；本会话已加载过技能时不再重复加载。
 2. 调用 `workflow_gate` `{ action: 'begin', topic: '<主题>' }`：`topic` 为 1–48 位字母/数字/中文/`._-`，对应工作流文档目录 `.engineering-workflow/<topic>/`。返回对齐卡 ID、当前提问工具 `askTool` 与 `askUser` 模板。
 3. 按 `askTool` 调用提问工具发送返回的 `askUser` 模板并等待用户回答：通常为 Deep PTC 的 `ask_user`（`id` 必须是返回的卡片 ID；对齐卡每题至少 2 个可选项并给出 `recommended`）；环境没有问题卡时自动降级为 DSH 原生 `ask_user_question`（传入 `askUser.questions`）。回答到齐后阶段自动进入 `requirements_draft`。
 4. 写需求规格说明（仅允许 `.engineering-workflow/<topic>/` 内非 `design-` 开头文件）→ 调用 `workflow_gate` `{ action: 'request_requirements_confirm' }`，按 `askTool` 发送确认卡模板（`decision` 单选：`pass` 确认通过 / `revise` 需要修改，推荐 `pass` 并排在前面；原生模板用选项 label 中的 `pass` / `revise` 标记，推荐项必须在前）。用户选 `pass` → `requirements_confirmed`；选 `revise` → 退回 `requirements_draft`，需重新申请新卡。
@@ -56,7 +56,7 @@ plugin_manager({ action: 'install_bundle', target: '/home/dsh/engineering-workfl
 - 有 Deep PTC 问题时使用问题卡记录（`plugin:dsh-deep-ptc-mode/cards`，版本 2、`show`/`phase answered` 结构）推进阶段；没有 Deep PTC 问题卡时自动降级为 DSH 原生 `ask_user_question`，支持阻塞返回的答案批，也支持 timed 模式返回的 `pending` 结果与之后以 `user-question-reply` 消息到达的延迟回答。Deep PTC 升级改变卡片格式时需要同步适配。
 - 门禁只对 DSH 生效；其他 harness 使用同一技能文档时仍为文档级约束。
 - 子代理会话按会话独立投影：确认前 `subagent` / `subagent_fork` 已被拦截；确认后派发全部放行（子会话未打开开关时不受门禁约束）。
-- 界面开关只提供在 Web 客户端（`client.js`，注册在 `conversation.composer.dock`）；无 Web 界面的环境可用 `/workflow-gate on|off` 命令切换。
+- 界面开关只提供在 Web 客户端（`client.js`，新会话页注册在 `conversation.hero.options`，已有会话注册在 `conversation.composer.dock`）；无 Web 界面的环境可用 `/workflow-gate on|off` 命令切换。
 
 ## 测试
 

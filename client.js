@@ -7,6 +7,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const NS = 'engineering-workflow-gate';
     const SLOT = 'conversation.composer.dock';
+    const HERO_OPTIONS_SLOT = 'conversation.hero.options';
     const COMMAND_VIEW_SLOT = 'conversation.chat.commandview';
     const PROJECTION = 'engineeringWorkflowGate';
 
@@ -124,13 +125,15 @@ window.__ModuleLoader__.load({
             if (typeof execute !== 'function') return Promise.resolve({ ok: false, error: { message: 'remote commands are unavailable' } });
             return execute(sessionId, `/workflow-gate ${rawInput}`, []);
           };
-          child.slots.inject(SLOT, () => child.slots.register({
-            name: SLOT,
-            id: 'engineering-workflow-gate',
-            order: 90,
-            locale: NS,
-            inject: () => ({ runGateCommand }),
-          }, GateSwitch));
+          for (const name of [SLOT, HERO_OPTIONS_SLOT]) {
+            child.slots.inject(name, () => child.slots.register({
+              name,
+              id: 'engineering-workflow-gate',
+              order: 90,
+              locale: NS,
+              inject: () => ({ runGateCommand }),
+            }, GateSwitch));
+          }
         });
       },
     };
