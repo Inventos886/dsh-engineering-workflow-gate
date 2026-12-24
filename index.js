@@ -5,6 +5,7 @@ import {
   ACTIONS, GATE_TOOL_NAME, PROJECTION_KEY, STATE_VERSION, blankState, describePhase, foldState, parseState,
 } from './lib/state.js';
 import { evaluateGuard } from './lib/guard.js';
+import { ensureWorkflowSkill } from './lib/skill-install.js';
 
 export const name = 'engineering-workflow-gate';
 export const inject = ['tools', 'sessionProjections'];
@@ -213,6 +214,13 @@ export function workflowGateTool(readState) {
 
 /** Cordis 插件入口：注册投影、workflow_gate 工具与守卫，全部挂在 effect 上随插件卸载释放。 */
 export async function apply(ctx) {
+  // 安装/启用插件时检测 engineering-workflow 技能；缺失则自动安装内附技能，已存在不覆盖。
+  try {
+    const skill = ensureWorkflowSkill();
+    if (skill.status === 'installed') ctx.logger?.info?.('engineering-workflow-gate: installed bundled skill at %s', skill.path);
+  } catch (error) {
+    ctx.logger?.warn?.('engineering-workflow-gate: unable to install bundled engineering-workflow skill (%s)', error?.message ?? error);
+  }
   const projection = await ctx.sessionProjections.register({
     key: PROJECTION_KEY,
     stateVersion: STATE_VERSION,

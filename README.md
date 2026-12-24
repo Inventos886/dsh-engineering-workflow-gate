@@ -14,6 +14,15 @@ plugin_manager({ action: 'install_bundle', target: '/home/dsh/engineering-workfl
 
 安装结果 `application` 应为 `applied` 且插件启用。安装后对新会话生效；安装前已加载过 `engineering-workflow` 的会话会在投影折叠时被激活到 `alignment`（属预期行为，验证建议使用新会话）。
 
+### 自动安装 `engineering-workflow` 技能
+
+插件包内附带技能原文档 [`skill/SKILL.md`](skill/SKILL.md)。插件启用时自动检测用户技能目录：
+
+- 检查 `$DSH_HOME/skills/engineering-workflow/SKILL.md`、`$DSH_HOME/skills/engineering-workflow.md`、`$DSH_AGENTS_HOME/skills/engineering-workflow/SKILL.md`、`$DSH_AGENTS_HOME/skills/engineering-workflow.md`（未设置环境变量时分别回退到 `~/.dsh` 与 `~/.agents`）。
+- 任一位置已存在该技能时直接使用，**不覆盖**用户已有内容。
+- 全部不存在时，把内附的 `skill/SKILL.md` 写入 `$DSH_HOME/skills/engineering-workflow/SKILL.md`，无需手工复制。
+- 安装失败只记录警告，不阻断插件启用；可在 DSH 日志中查看原因。
+
 ## 使用（模型侧）
 
 1. 加载 `engineering-workflow` 技能 → 门禁自动激活到 `alignment`。
@@ -44,3 +53,7 @@ plugin_manager({ action: 'install_bundle', target: '/home/dsh/engineering-workfl
 ## 测试
 
 在 `/home/dsh/engineering-workflow-gate` 下运行 `node --test tests/*.test.js`（等价 `npm test`），全部基于 Node 内置测试运行器与假 ctx/假 session，不依赖 DSH 运行时。开发与维护细节见 [AGENTS.md](AGENTS.md)。
+
+## 许可
+
+[MIT License](LICENSE)。
