@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { applyAction, blankState, foldState } from '../lib/state.js';
-import { evaluateGuard, extractPatchPaths, validatePendingAskUser } from '../lib/guard.js';
+import { ASK_TOOL_NATIVE, applyAction, blankState, foldState } from '../lib/state.js';
+import { evaluateGuard, extractPatchPaths, validatePendingAskUser, validatePendingNativeAskUser } from '../lib/guard.js';
 
 const CWD = '/workspace/project';
 const TOPIC = 'gate';
@@ -324,4 +324,66 @@ test('validatePendingAskUser 直接调用校验卡片参数', () => {
   assert.ok(validatePendingAskUser({ arguments: {} }, card).length > 0);
   assert.ok(validatePendingAskUser(undefined, card).length > 0);
   assert.deepEqual(validatePendingAskUser({ arguments: valid }, null), ['当前没有待确认的提问卡']);
+});
+
+test('ask_user_question 在 pendingCard 存在时校验原生参数，不合规则拒绝', () => {
+  const state = alignmentState();
+  const validAlignment = {
+    questions: [{ id: 'q1', header: '需求对齐', question: '范围？', options: [{ label: '方案A' }, { label: '方案B' }] }],
+  };
+  assertAllowed(state, execOf('ask_user_question', validAlignment));
+  assertAllowed(state, execOf('ask_user_question', { questions: [{ id: 'q1', question: '无选项也允许' }] }));
+  assertDenied(state, execOf('ask_user_question', { questions: [] }), 'ask_user_question', '当前阶段 alignment', 'questions 至少需要 1 题', '应完成的下一步', '不要尝试关闭工作流开关');
+  assertDenied(state, execOf('ask_user_question', { questions: [{ id: 'q1', question: 'a' }, { id: 'q1', question: 'b' }] }), 'id 不能重复');
+  assertDenied(state, execOf('ask_user_question', { questions: [{ id: 'q1', question: ' ' }] }), 'question 必填');
+
+  const draft = requirementsShownState();
+  const validConfirm = {
+    questions: [{
+      id: 'decision', header: '确认需求规格说明', question: '是否确认通过？',
+      options: [{ label: '确认通过 (pass)' }, { label: '需要修改 (revise)' }],
+    }],
+  };
+  assertAllowed(draft, execOf('ask_user_question', validConfirm));
+  assertDenied(draft, execOf('ask_user_question', { questions: [{ ...validConfirm.questions[0], id: 'other' }] }), "id 为 'decision'", 'askUser');
+  assertDenied(draft, execOf('ask_user_question', { questions: [{ ...validConfirm.questions[0], options: [{ label: '确认通过 (pass)' }] }] }), '缺少带 revise 标记的选项');
+  assertDenied(draft, execOf('ask_user_question', { questions: [{ ...validConfirm.questions[0], options: [{ label: '确认通过' }, { label: '需要修改' }] }] }), 'pass');
+  assertDenied(draft, execOf('ask_user_question', { questions: [{ ...validConfirm.questions[0], multi_select: true }] }), '不能多选');
+
+  assertAllowed(requirementsDraftState(), execOf('ask_user_question', { questions: [] }));
+  const designPendingCancel = applyAction(designConfirmedState(), { action: 'request_cancel' }, 'call-cancel');
+  const cancelArgs = { questions: [{ id: 'decision', question: '取消？', options: [{ label: '继续当前工作流 (revise)' }, { label: '确认取消工作流 (pass)' }] }] };
+  assertAllowed(designPendingCancel, execOf('ask_user_question', cancelArgs));
+  assertDenied(designPendingCancel, execOf('ask_user_question', { questions: [{ ...cancelArgs.questions[0], options: [{ label: '确认' }] }] }), '当前阶段 design_confirmed', 'pass');
+});
+
+test('拒绝文案追加不关闭开关与不绕过的指引，并按 askTool 生成下一步', () => {
+  const state = requirementsDraftState();
+  const write = execOf('write', { file_path: 'src/index.js', content: 'x' });
+  const deep = evaluateGuard(write, () => state);
+  assert.ok(deep.reason.endsWith('请按应完成的下一步处理，不要尝试关闭工作流开关或绕过门禁。'));
+  assert.ok(deep.reason.includes('ask_user'));
+  const native = evaluateGuard(write, () => state, { askToolFor: () => ASK_TOOL_NATIVE });
+  assert.ok(native.reason.includes('ask_user_question'));
+  assert.ok(native.reason.endsWith('请按应完成的下一步处理，不要尝试关闭工作流开关或绕过门禁。'));
+  const fallback = evaluateGuard(write, () => state, { askToolFor: () => { throw new Error('tools unavailable'); } });
+  assert.ok(fallback.reason.includes('ask_user'));
+  assertAllowed(completedState(), write);
+  const denied = evaluateGuard(execOf('ask_user_question', { questions: [] }), () => alignmentState());
+  assert.ok(denied.reason.endsWith('请按应完成的下一步处理，不要尝试关闭工作流开关或绕过门禁。'));
+});
+
+test('validatePendingNativeAskUser 直接调用校验原生卡片参数', () => {
+  const card = { id: REQUIREMENTS_CARD, kind: 'requirements_confirm' };
+  const valid = { questions: [{ id: 'decision', question: '确认？', options: [{ label: '确认通过 (pass)' }, { label: '需要修改 (revise)' }] }] };
+  assert.deepEqual(validatePendingNativeAskUser({ arguments: valid }, card), []);
+  assert.ok(validatePendingNativeAskUser({ arguments: { questions: [] } }, card).length > 0);
+  assert.ok(validatePendingNativeAskUser(undefined, card).length > 0);
+  assert.deepEqual(validatePendingNativeAskUser({ arguments: valid }, null), ['当前没有待确认的提问卡']);
+});
+
+test('design_confirmed 待确认取消卡的拒绝文案提示待确认问题而不是继续实施', () => {
+  const pending = applyAction(designConfirmedState(), { action: 'request_cancel' }, 'call-cancel-pending');
+  const denial = assertDenied(pending, execOf('ask_user_question', { questions: [] }), '当前阶段 design_confirmed', '（cancel）', pending.pendingCard.id, '不要尝试关闭工作流开关');
+  assert.ok(!denial.reason.includes('完成后调用 workflow_gate finish'));
 });

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   createSkillInjector, hasWorkflowSkillMessage, renderWorkflowSkillContent, userRequestedWorkflowSkill,
 } from '../lib/skill-inject.js';
+import { ASK_TOOL_DEEP_PTC, ASK_TOOL_NATIVE } from '../lib/state.js';
 
 const SKILL = {
   name: 'engineering-workflow',
@@ -15,11 +16,14 @@ const signal = new AbortController().signal;
 
 function makeInjector(overrides = {}) {
   const calls = { next: 0, load: 0, warnings: [] };
-  const readState = overrides.readState ?? (() => ({ active: true, phase: 'alignment', skillLoaded: false }));
+  const readState = overrides.readState ?? (() => ({
+    active: true, phase: 'alignment', skillLoaded: false, workflowSeq: 1, contextKey: '1:alignment',
+  }));
   const loadSkill = overrides.loadSkill ?? (async () => SKILL);
   const injector = createSkillInjector({
     readState,
     loadSkill: async input => { calls.load += 1; return loadSkill(input); },
+    resolveAskTool: overrides.resolveAskTool ?? (() => ASK_TOOL_DEEP_PTC),
     logger: { warn: (...args) => calls.warnings.push(args) },
   });
   const run = async (payload = {}, base = { kind: 'enter', messages: [] }) => {
@@ -67,10 +71,10 @@ test('开关打开且未加载时注入一条技能消息，保留已有消息�
 
 test('开关未打开、技能已加载或阶段不在受控阶段时不注入', async () => {
   for (const state of [
-    { active: false, phase: 'inactive', skillLoaded: false },
-    { active: true, phase: 'alignment', skillLoaded: true },
-    { active: true, phase: 'design_confirmed', skillLoaded: false },
-    { active: true, phase: 'completed', skillLoaded: false },
+    { active: false, phase: 'inactive', skillLoaded: false, workflowSeq: 0, contextKey: '0:inactive' },
+    { active: true, phase: 'alignment', skillLoaded: true, workflowSeq: 1, contextKey: '1:alignment' },
+    { active: true, phase: 'design_confirmed', skillLoaded: false, workflowSeq: 1, contextKey: '1:design_confirmed' },
+    { active: true, phase: 'completed', skillLoaded: false, workflowSeq: 1, contextKey: '1:completed' },
   ]) {
     const { run, calls } = makeInjector({ readState: () => state });
     const { decision } = await run();
@@ -124,4 +128,40 @@ test('消息检测辅助函数只认 engineering-workflow', () => {
   assert.equal(userRequestedWorkflowSkill([{ source: { kind: 'user' }, content: [{ type: 'text', text: '/engineering-workflow' }] }]), true);
   assert.equal(userRequestedWorkflowSkill([{ source: { kind: 'user' }, content: [{ type: 'text', text: '/engineering-workflow-x' }] }]), false);
   assert.equal(userRequestedWorkflowSkill([{ source: { kind: 'skill-invocation' }, content: [{ type: 'text', text: '/engineering-workflow' }] }]), false);
+});
+
+test('进入新阶段时注入一条阶段上下文，原生降级环境提示 ask_user_question', async () => {
+  const state = { active: true, phase: 'requirements_draft', skillLoaded: true, workflowSeq: 1, contextKey: '1:alignment' };
+  const { run, calls } = makeInjector({ readState: () => state, resolveAskTool: () => ASK_TOOL_NATIVE });
+  const { decision } = await run();
+  assert.equal(calls.load, 0);
+  assert.equal(decision.messages.length, 1);
+  const message = decision.messages[0];
+  assert.equal(message.role, 'user');
+  assert.deepEqual(message.source, { kind: 'engineering-workflow-phase', phase: 'requirements_draft', workflowSeq: 1 });
+  assert.ok(message.content[0].text.includes('当前阶段 requirements_draft'));
+  assert.ok(message.content[0].text.includes('request_requirements_confirm'));
+  assert.ok(message.content[0].text.includes('ask_user_question'));
+  assert.ok(message.content[0].text.includes('不要自行关闭工作流开关'));
+
+  const again = await makeInjector({ readState: () => state }).run({ messages: [message] }, { kind: 'enter', messages: [message] });
+  assert.deepEqual(again.decision.messages, [message]);
+
+  const nextState = { ...state, phase: 'requirements_confirmed', contextKey: '1:requirements_draft' };
+  const next = await makeInjector({ readState: () => nextState }).run({}, { kind: 'enter', messages: [message] });
+  assert.equal(next.decision.messages.length, 2);
+  assert.equal(next.decision.messages[1].source.phase, 'requirements_confirmed');
+  assert.ok(next.decision.messages[1].content[0].text.includes('ask_user'));
+});
+
+test('技能加载失败时仍注入阶段上下文', async () => {
+  const { run, calls } = makeInjector({
+    readState: () => ({ active: true, phase: 'alignment', skillLoaded: false, workflowSeq: 1, contextKey: '0:inactive' }),
+    loadSkill: async () => { throw new Error('load failed'); },
+  });
+  const { decision } = await run();
+  assert.equal(calls.load, 1);
+  assert.equal(calls.warnings.length, 1);
+  assert.equal(decision.messages.length, 1);
+  assert.equal(decision.messages[0].source.kind, 'engineering-workflow-phase');
 });

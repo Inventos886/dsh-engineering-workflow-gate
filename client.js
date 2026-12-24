@@ -7,6 +7,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const NS = 'engineering-workflow-gate';
     const SLOT = 'conversation.composer.dock';
+    const COMMAND_VIEW_SLOT = 'conversation.chat.commandview';
     const PROJECTION = 'engineeringWorkflowGate';
 
     const zh = {
@@ -16,6 +17,7 @@ window.__ModuleLoader__.load({
       offStatus: '已关闭',
       failed: '切换失败：{message}',
       unavailable: '宿主命令暂不可用',
+      commandFailed: '命令失败',
     };
     const en = {
       label: 'Engineering workflow',
@@ -24,8 +26,11 @@ window.__ModuleLoader__.load({
       offStatus: 'Off',
       failed: 'Switch failed: {message}',
       unavailable: 'Host command unavailable',
+      commandFailed: 'Command failed',
     };
 
+    const COMMAND_VIEW_CSS = '[data-chat-flow-kind="command"]:has(.ewfg-command-hidden){display:none!important;}'
+      + '.ewfg-command-error{font-size:12px;line-height:18px;color:var(--dsw-alias-state-danger-primary,#c0392b);white-space:pre-wrap;}';
     const CSS = [
       '.ewfg-row{display:flex;align-items:center;gap:8px;padding:2px 4px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,inherit);}',
       '.ewfg-label{color:var(--dsw-alias-label-secondary,inherit);}',
@@ -89,10 +94,30 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /** /workflow-gate 的宿主命令事件不进入对话 UI：只留隐藏标记，由上方 CSS 隐藏整条命令行。 */
+    function HiddenGateCommandRow(props) {
+      if (props?.node?.outcome?.kind === 'error') {
+        const text = props.node.outcome.text ?? props.t?.('commandFailed') ?? 'Command failed';
+        return h(React.Fragment, null,
+          h('style', { key: 'style' }, COMMAND_VIEW_CSS),
+          h('span', { key: 'error', className: 'ewfg-command-error' }, text)
+        );
+      }
+      return h(React.Fragment, null,
+        h('style', { key: 'style' }, COMMAND_VIEW_CSS),
+        h('span', { key: 'marker', className: 'ewfg-command-hidden', 'aria-hidden': 'true' })
+      );
+    }
+
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'engineering-workflow-gate: locale');
+        ctx.slots.inject(COMMAND_VIEW_SLOT, () => ctx.slots.register({
+          name: COMMAND_VIEW_SLOT,
+          key: 'workflow-gate',
+          locale: NS,
+        }, HiddenGateCommandRow));
         ctx.inject(['remote', 'remote.commands'], child => {
           const runGateCommand = (sessionId, rawInput) => {
             const execute = child.remote?.commands?.execute;

@@ -74,8 +74,22 @@ test('client bundle 声明插件、注册会话输入区开关并接入 /workflo
   plugin.apply(ctx);
   assert.equal(calls.locale.ns, 'engineering-workflow-gate');
   assert.deepEqual(Object.keys(calls.locale.catalog.zh).sort(), Object.keys(calls.locale.catalog.en).sort());
-  assert.equal(calls.slots.length, 1);
-  const { definition, component } = calls.slots[0];
+  assert.equal(calls.slots.length, 2);
+  const commandRowSlot = calls.slots.find(slot => slot.definition.name === 'conversation.chat.commandview');
+  assert.ok(commandRowSlot);
+  assert.equal(commandRowSlot.definition.key, 'workflow-gate');
+  assert.equal(commandRowSlot.definition.locale, 'engineering-workflow-gate');
+  const hiddenNodes = flatten(commandRowSlot.component({}));
+  assert.ok(hiddenNodes.some(node => node.type === 'style' && String(node.children[0]).includes('data-chat-flow-kind="command"')));
+  assert.ok(hiddenNodes.some(node => node.type === 'span' && node.props.className === 'ewfg-command-hidden'));
+  const errorNodes = flatten(commandRowSlot.component({
+    node: { outcome: { kind: 'error', text: '用法：/workflow-gate on 或 /workflow-gate off' } },
+    t: key => key,
+  }));
+  assert.ok(errorNodes.some(node => node.type === 'span' && node.props.className === 'ewfg-command-error'
+    && node.children.includes('用法：/workflow-gate on 或 /workflow-gate off')));
+  assert.ok(!errorNodes.some(node => node?.props?.className === 'ewfg-command-hidden'));
+  const { definition, component } = calls.slots.find(slot => slot.definition.name === 'conversation.composer.dock');
   assert.equal(definition.name, 'conversation.composer.dock');
   assert.equal(definition.id, 'engineering-workflow-gate');
   assert.equal(definition.order, 90);
@@ -107,7 +121,7 @@ test('开关按投影状态显示已开启，点击发送 /workflow-gate off', a
   const plugin = config.factory(() => react);
   const { ctx, calls } = createFakeContext();
   plugin.apply(ctx);
-  const { definition, component } = calls.slots[0];
+  const { definition, component } = calls.slots.find(slot => slot.definition.name === 'conversation.composer.dock');
   const injected = definition.inject();
   const props = {
     sessionId: 'session-2',
@@ -135,7 +149,7 @@ test('宿主命令失败时显示错误文案，命令不可用时开关禁用',
     return callback({ remote: { commands: { execute: failing } }, slots: ctx.slots });
   };
   plugin.apply(ctx);
-  const { definition, component } = calls.slots[0];
+  const { definition, component } = calls.slots.find(slot => slot.definition.name === 'conversation.composer.dock');
   const injected = definition.inject();
   const props = {
     sessionId: 'session-3',
