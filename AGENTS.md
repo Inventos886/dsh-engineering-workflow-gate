@@ -14,7 +14,7 @@
 | `lib/paths.js` | cwd 解析、topic 校验、路径规范化与工作流文档目录归属判断 |
 | `lib/skill-install.js` | 随插件内附技能：`ensureWorkflowSkill` 检测用户技能根目录，缺失时把 `skill/SKILL.md` 写入 `$DSH_HOME/skills/engineering-workflow/SKILL.md`，已存在不覆盖 |
 | `lib/skill-inject.js` | 强制加载与阶段上下文：`renderWorkflowSkillContent` 按 DSH 规范渲染、`createWorkflowSkillMessage`、`createSkillInjector({ readState, loadSkill, resolveAskTool, logger })`（pre-step 注入器；技能已加载/手势/非受控阶段不重复加载，阶段或工作流变化时注入一次阶段上下文） |
-| `client.js` | 浏览器半（`window.__ModuleLoader__`）：在 `conversation.composer.dock` 渲染会话开关，按投影 wire 视图显示，点击经 `remote.commands.execute` 调用 `/workflow-gate on|off`；在 `conversation.chat.commandview` 注册 `workflow-gate` 渲染，成功/运行中的开关命令行隐藏，失败命令保留错误文案 |
+| `client.js` | 浏览器半（`window.__ModuleLoader__`）：在 `conversation.hero.options`（新会话页选项行）与 `conversation.composer.dock`（已有会话输入区下方）共用同一组件渲染开关，按投影 wire 视图显示，点击经 `remote.commands.execute` 调用 `/workflow-gate on|off`；在 `conversation.chat.commandview` 注册 `workflow-gate` 渲染，成功/运行中的开关命令行隐藏，失败命令保留错误文案 |
 | `skill/SKILL.md` | 插件附带的 `engineering-workflow` 技能原文档（与 `/root/.dsh/skills/engineering-workflow/SKILL.md` 同步维护） |
 | `LICENSE` | MIT 许可 |
 | `cordis.patch.yml` | bundle patch：`- insert: - id: engineering-workflow-gate / name: dsh-engineering-workflow-gate` |
@@ -24,7 +24,7 @@
 | `tests/plugin.test.js` | 插件接线：假 ctx/假 session 验证 `apply` 注册、提问工具检测、`/workflow-gate` 命令、pre-step 技能与阶段上下文注入、`workflow_gate` 执行与原生降级模板、守卫分派、投影按会话隔离 |
 | `tests/ask-tool.test.js` | 提问工具检测：两种工具优先 `ask_user`、仅原生时降级、缺失/异常回退与包装函数 |
 | `tests/skill-inject.test.js` | 注入器：规范渲染、首次注入、已加载/手势/拒绝/非受控阶段跳过、阶段上下文注入与去重、原生环境提示、失败只告警 |
-| `tests/client.test.js` | 客户端 bundle：fake react/ctx 校验 `window.__ModuleLoader__` 注册、开关渲染、命令调用与错误显示 |
+| `tests/client.test.js` | 客户端 bundle：fake react/ctx 校验 `window.__ModuleLoader__` 注册、两个槽位注册开关、开关渲染、命令调用与错误显示 |
 | `tests/skill-install.test.js` | 技能自动安装：缺失时写入内附技能、已存在不覆盖、`~/.agents` 根检测、`apply` 触发安装 |
 
 ## 约束（不要违反）
@@ -98,6 +98,7 @@
 - `Object.is` 引用相等是投影性能前提：不关心的事件必须原样返回 `state`，不要在 fold 中做无意义拷贝。
 - `apply` 里 `ctx.sessionProjections.register` 需要 `await`，返回句柄的 `stateOf(session)` 是同步读取；投影、工具、守卫、命令、pre-step 五个注册都挂在 `ctx.effect` 上，测试用假 ctx 验证 disposer。
 - 客户端 bundle 与宿主靠 `remote.commands.execute(sessionId, '/workflow-gate on', [])` 通信；`dsh.client` 需要在 `package.json` 声明，且 `client.js` 的插件 `inject` 为 `['slots', 'locale']`、内部 `ctx.inject(['remote', 'remote.commands'], ...)` 注册槽位。改 `client.js` 后需要 profile 重新组合或刷新页面才能在 Web 中看到。
+- 新会话空白页的 `data-content-phase` 为 `hero`，宿主输入栏 `variant` 为 `hero`，此时 `conversation.composer.dock` 不渲染（已有会话才渲染）；新会话页的 `conversation.hero.options` 仅在已有空白会话（`sessionId` 已创建）时渲染。因此开关必须同时注册到 `conversation.hero.options` 和 `conversation.composer.dock`，只改一处会导致新会话或历史会话缺少开关。
 - Web profile 中本地技能提供者挂在预设（agent）作用域，`ctx.skills.get('engineering-workflow', ...)` 必须带 `scope: agent`（由 pre-step 的 `agent` 提供），否则宿主层只看到空目录而返回 `undefined`，导致强制加载静默跳过。
 - 投影 `stateVersion` 从 2 升 3 后旧缓存/旧状态会被丢弃；若再改 state 字段或折叠语义，同步递增 `stateVersion` 并更新 `parseState` 与测试。
 - 原生降级用公开的 `ctx.tools.get(name, agent)` 检测（会受 `restrict` 影响），`ask_user` 优先、`ask_user_question` 次之，异常或缺失回退 `ask_user`。当前 Web profile 的 Deep PTC 预设把原生 `ask_user_question` 包装为 timed 模式（默认超时 120s），超时返回 `{ pending: true, callId, message }`，用户延迟回答以 `user-question-reply` 消息到达；投影按此契约保留卡片并用延迟回答推进阶段。
