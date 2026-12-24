@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  ACTIONS, CARD_KINDS, GATE_COMMAND_NAME, LEDGER_EVENT, PHASES, applyAction, blankState, describePhase, foldState,
-  gateView, parseGateView, parseState, validateCardStructure,
+  ACTIONS, ASK_TOOL_DEEP_PTC, ASK_TOOL_NATIVE, CARD_KINDS, GATE_COMMAND_NAME, LEDGER_EVENT, PHASE_CONTEXT_SOURCE, PHASES,
+  applyAction, blankState, describePhase, foldState, gateView, nativeAnswersToAnswers, parseGateView, parseState,
+  validateCardStructure, validateNativeAskStructure,
 } from '../lib/state.js';
 
 const SKILL_USER_MESSAGE = {
@@ -85,19 +86,21 @@ function designConfirmed() {
 
 test('blankState 与设计文档状态结构一致', () => {
   assert.deepEqual(blankState(), {
-    v: 2, active: false, phase: 'inactive', topic: '', workflowSeq: 0, cardSeq: 0, pendingCard: null, lastAction: null, skillLoaded: false,
+    v: 3, active: false, phase: 'inactive', topic: '', workflowSeq: 0, cardSeq: 0, pendingCard: null, lastAction: null, skillLoaded: false,
+    contextKey: '0:inactive',
   });
 });
 
 test('parseState 接受合法状态并拒绝非法状态', () => {
   assert.deepEqual(parseState(blankState()), blankState());
   assert.equal(parseState(designConfirmed()).phase, 'design_confirmed');
-  for (const bad of [null, 1, 'x', [], { ...blankState(), v: 1 }, { ...blankState(), active: 'yes' }, { ...blankState(), skillLoaded: 'yes' }, { ...blankState(), phase: 'unknown' }, { ...blankState(), workflowSeq: -1 }, { ...blankState(), cardSeq: 1.5 }, { ...blankState(), topic: 1 }]) {
+  for (const bad of [null, 1, 'x', [], { ...blankState(), v: 2 }, { ...blankState(), active: 'yes' }, { ...blankState(), skillLoaded: 'yes' }, { ...blankState(), contextKey: 1 }, { ...blankState(), phase: 'unknown' }, { ...blankState(), workflowSeq: -1 }, { ...blankState(), cardSeq: 1.5 }, { ...blankState(), topic: 1 }]) {
     assert.throws(() => parseState(bad));
   }
   assert.throws(() => parseState({ ...blankState(), pendingCard: { id: '', kind: 'alignment' } }));
   assert.throws(() => parseState({ ...blankState(), pendingCard: { id: 'x', kind: 'unknown' } }));
   assert.throws(() => parseState({ ...blankState(), pendingCard: { id: 'x', kind: 'alignment', shownRev: -1 } }));
+  assert.throws(() => parseState({ ...blankState(), pendingCard: { id: 'x', kind: 'alignment', nativeCallId: '' } }));
   assert.throws(() => parseState({ ...blankState(), lastAction: { callId: 'c', action: 'confirm' } }));
   assert.throws(() => parseState({ ...blankState(), lastAction: { callId: '', action: 'status' } }));
   assert.ok(PHASES.includes('alignment'));
@@ -108,7 +111,8 @@ test('parseState 接受合法状态并拒绝非法状态', () => {
 test('界面开关命令激活门禁，关闭只放开门禁并保留已加载技能标记', () => {
   const activated = foldState(blankState(), ACTIVATE);
   assert.deepEqual(activated, {
-    v: 2, active: true, phase: 'alignment', topic: '', workflowSeq: 1, cardSeq: 0, pendingCard: null, lastAction: null, skillLoaded: false,
+    v: 3, active: true, phase: 'alignment', topic: '', workflowSeq: 1, cardSeq: 0, pendingCard: null, lastAction: null, skillLoaded: false,
+    contextKey: '0:inactive',
   });
   // 打开期间重复打开不重置
   assert.ok(Object.is(foldState(activated, ACTIVATE), activated));
@@ -178,14 +182,17 @@ test('开关激活期间加载技能只补记 skillLoaded 不重置阶段；结�
   assert.ok(Object.is(foldState(loaded, toolCall('skill', 'call-skill-2', { name: 'engineering-workflow' })), loaded));
 
   const finished = fold([gateCall('finish', 'call-finish')], designConfirmed());
-  assert.equal(finished.active, false);
+  assert.equal(finished.active, true);
   assert.equal(finished.phase, 'completed');
   assert.equal(finished.pendingCard, null);
 
-  const reactivated = foldState(finished, ACTIVATE);
+  const off = foldState(finished, switchEvent('off'));
+  assert.equal(off.active, false);
+  assert.equal(off.phase, 'inactive');
+  const reactivated = foldState(off, ACTIVATE);
   assert.deepEqual(reactivated, {
-    v: 2, active: true, phase: 'alignment', topic: '', workflowSeq: 2, cardSeq: 0, pendingCard: null, lastAction: null,
-    skillLoaded: finished.skillLoaded,
+    v: 3, active: true, phase: 'alignment', topic: '', workflowSeq: 2, cardSeq: 0, pendingCard: null, lastAction: null,
+    skillLoaded: finished.skillLoaded, contextKey: off.contextKey,
   });
   const next = foldState(reactivated, gateCall('begin', 'call-begin-2', { topic: 'gate' }));
   assert.equal(next.pendingCard.id, 'ewf-2-alignment-1');
@@ -261,11 +268,11 @@ test('request_requirements_confirm 与 request_design_confirm 生成确认卡并
   assert.ok(Object.is(applyAction(confirmed, { action: 'request_requirements_confirm' }, 'call-req-wrong'), confirmed));
 });
 
-test('finish 只在 design_confirmed 合法并关闭门禁', () => {
+test('finish 只在 design_confirmed 合法并标记完成，开关保持开启', () => {
   const confirmed = requirementsConfirmed();
   assert.ok(Object.is(applyAction(confirmed, { action: 'finish' }, 'call-1'), confirmed));
   const done = applyAction(designConfirmed(), { action: 'finish' }, 'call-2');
-  assert.equal(done.active, false);
+  assert.equal(done.active, true);
   assert.equal(done.phase, 'completed');
   assert.deepEqual(done.lastAction, { callId: 'call-2', action: 'finish' });
   assert.ok(Object.is(applyAction(done, { action: 'begin', topic: 'gate' }, 'call-3'), done));
@@ -473,7 +480,7 @@ test('完整流程：对齐 → 需求确认 → 设计确认 → 完成', () =>
   assert.equal(designed.phase, 'design_confirmed');
   const done = foldState(designed, gateCall('finish', 'call-finish'));
   assert.equal(done.phase, 'completed');
-  assert.equal(done.active, false);
+  assert.equal(done.active, true);
   // 每个阶段的状态都能通过 parseState
   for (const state of [activated, alignmentShown, draft, confirmed, designed, done]) assert.equal(parseState(state), state);
 });
@@ -549,4 +556,206 @@ test('gateView 提供客户端开关所需的纯 JSON 视图', () => {
   assert.throws(() => parseGateView({ ...blank, active: 'yes' }));
   assert.throws(() => parseGateView({ ...blank, phase: 'unknown' }));
   assert.throws(() => parseGateView({ ...blank, skillLoaded: 1 }));
+});
+
+const phaseContextMessage = (phase, workflowSeq) => ({
+  type: 'user/message',
+  data: { role: 'user', content: [{ type: 'text', text: '阶段上下文' }], source: { kind: PHASE_CONTEXT_SOURCE, phase, workflowSeq } },
+});
+const nativeCall = (args, callId = 'ask-call-1') => toolCall('ask_user_question', callId, args);
+const nativeResult = (callId, value, overrides = {}) => ({
+  type: 'tool/result',
+  data: { message: { toolCallId: callId, content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] }, ...overrides },
+});
+const nativeReply = (callId, answers, overrides = {}) => ({
+  type: 'user/message',
+  data: {
+    role: 'user',
+    content: [{ type: 'text', text: JSON.stringify({ kind: 'answer_to_pending_question', tool: 'ask_user_question', callId, questions: [], answers }) }],
+    source: { kind: 'user-question-reply', callId, outcome: 'answered' },
+    ...overrides,
+  },
+});
+const nativeAlignmentArgs = () => ({ questions: [{ id: 'q1', question: '范围？', options: [{ label: '方案A' }, { label: '方案B' }] }] });
+const nativeConfirmArgs = () => ({
+  questions: [{
+    id: 'decision', header: '确认需求规格说明', question: '是否确认通过？',
+    options: [{ label: '确认通过 (pass)' }, { label: '需要修改 (revise)' }],
+  }],
+});
+
+test('validateNativeAskStructure 校验原生 ask_user_question 参数', () => {
+  assert.deepEqual(validateNativeAskStructure('alignment', nativeAlignmentArgs()), []);
+  assert.deepEqual(validateNativeAskStructure('alignment', { questions: [{ id: 'q1', question: '无选项也允许' }] }), []);
+  assert.ok(validateNativeAskStructure('alignment', null).length > 0);
+  assert.ok(validateNativeAskStructure('alignment', { questions: [] }).length > 0);
+  assert.ok(validateNativeAskStructure('alignment', { questions: [{ question: '缺 id' }] }).length > 0);
+  assert.ok(validateNativeAskStructure('alignment', { questions: [{ id: 'q1', question: ' ' }] }).length > 0);
+  assert.ok(validateNativeAskStructure('alignment', { questions: [{ id: 'q1', question: 'a' }, { id: 'q1', question: 'b' }] }).length > 0);
+  assert.ok(validateNativeAskStructure('alignment', { questions: [{ id: 'q1', question: 'a', options: [] }] }).length > 0);
+  assert.ok(validateNativeAskStructure('alignment', { questions: [{ id: 'q1', question: 'a', options: [{ label: '' }] }] }).length > 0);
+  assert.ok(validateNativeAskStructure('alignment', { questions: [{ id: 'q1', question: 'a', multi_select: 'yes' }] }).length > 0);
+
+  assert.deepEqual(validateNativeAskStructure('requirements_confirm', nativeConfirmArgs()), []);
+  assert.deepEqual(validateNativeAskStructure('design_confirm', nativeConfirmArgs()), []);
+  const confirm = nativeConfirmArgs();
+  assert.ok(validateNativeAskStructure('requirements_confirm', { questions: [{ ...confirm.questions[0], id: 'other' }] }).length > 0);
+  assert.ok(validateNativeAskStructure('requirements_confirm', { questions: [{ ...confirm.questions[0], multi_select: true }] }).length > 0);
+  assert.ok(validateNativeAskStructure('requirements_confirm', { questions: [{ ...confirm.questions[0], options: [{ label: '确认通过' }] }] }).length > 0);
+  assert.ok(validateNativeAskStructure('design_confirm', { questions: [{ ...confirm.questions[0], options: [{ label: '需要修改 (revise)' }] }] }).length > 0);
+  const cancel = { questions: [{ id: 'decision', question: '取消？', options: [{ label: '继续当前工作流 (revise)' }, { label: '确认取消工作流 (pass)' }] }] };
+  assert.deepEqual(validateNativeAskStructure('cancel', cancel), []);
+  assert.ok(validateNativeAskStructure('unknown', nativeAlignmentArgs()).length > 0);
+});
+
+test('nativeAnswersToAnswers 把原生答案批转换为内部 answers', () => {
+  assert.deepEqual(nativeAnswersToAnswers('alignment', [{ id: 'q1', selected: ['方案A'] }]), { q1: ['方案A'] });
+  assert.deepEqual(nativeAnswersToAnswers('alignment', [{ id: 'q1', selected: [], custom: '自定义' }]), { q1: '自定义' });
+  assert.deepEqual(nativeAnswersToAnswers('alignment', [{ id: 'q1', selected: ['a'] }, null, { id: '' }, { id: 'q2', selected: [''] }]), { q1: ['a'], q2: '' });
+  assert.equal(nativeAnswersToAnswers('requirements_confirm', [{ id: 'decision', selected: ['确认通过 (pass)'] }]).decision, 'pass');
+  assert.equal(nativeAnswersToAnswers('requirements_confirm', [{ id: 'decision', selected: ['需要修改 (revise)'] }]).decision, 'revise');
+  assert.equal(nativeAnswersToAnswers('design_confirm', [{ id: 'decision', custom: 'PASS' }]).decision, 'pass');
+  assert.equal(nativeAnswersToAnswers('cancel', [{ id: 'decision', selected: ['其他'] }]).decision, '');
+  assert.deepEqual(nativeAnswersToAnswers('requirements_confirm', null), {});
+});
+
+test('阶段上下文消息按 source 匹配更新 contextKey，不匹配或重复时返回原引用', () => {
+  const activated = foldState(blankState(), ACTIVATE);
+  assert.equal(activated.contextKey, '0:inactive');
+  const aligned = foldState(activated, phaseContextMessage('alignment', 1));
+  assert.equal(aligned.contextKey, '1:alignment');
+  assert.ok(Object.is(foldState(aligned, phaseContextMessage('alignment', 1)), aligned));
+  assert.ok(Object.is(foldState(aligned, phaseContextMessage('requirements_draft', 1)), aligned));
+  assert.ok(Object.is(foldState(aligned, phaseContextMessage('alignment', 2)), aligned));
+  assert.ok(Object.is(foldState(aligned, { type: 'user/message', data: { source: { kind: PHASE_CONTEXT_SOURCE, phase: 'alignment' } } }), aligned));
+  const draft = requirementsDraft();
+  assert.equal(foldState(draft, phaseContextMessage('requirements_draft', 1)).contextKey, '1:requirements_draft');
+  const off = foldState(aligned, switchEvent('off'));
+  assert.equal(off.contextKey, '1:alignment');
+  assert.equal(foldState(off, phaseContextMessage('inactive', 1)).contextKey, '1:inactive');
+});
+
+test('原生 ask_user_question 调用与结果批推进、退回、取消与清卡', () => {
+  const shown = alignmentCardShown();
+  assert.ok(Object.is(foldState(shown, nativeCall({ questions: [] }, 'bad-call')), shown));
+  const bound = foldState(shown, nativeCall(nativeAlignmentArgs()));
+  assert.equal(bound.pendingCard.nativeCallId, 'ask-call-1');
+  assert.ok(Object.is(foldState(bound, nativeCall(nativeAlignmentArgs(), 'ask-call-2')), bound));
+  assert.ok(Object.is(foldState(bound, nativeResult('other-call', { answers: [{ id: 'q1', selected: ['方案A'] }] })), bound));
+  const broken = foldState(bound, nativeResult('ask-call-1', 'not-json'));
+  assert.equal(broken.pendingCard, null);
+  assert.equal(broken.phase, 'alignment');
+  const errored = foldState(bound, nativeResult('ask-call-1', { answers: [] }, { error: { message: 'cancelled' } }));
+  assert.equal(errored.pendingCard, null);
+  assert.equal(errored.phase, 'alignment');
+  const draft = foldState(bound, nativeResult('ask-call-1', { answers: [{ id: 'q1', selected: ['方案A'] }] }));
+  assert.equal(draft.phase, 'requirements_draft');
+  assert.equal(draft.pendingCard, null);
+  const reqPending = applyAction(draft, { action: 'request_requirements_confirm' }, 'call-req');
+  const reqBound = foldState(reqPending, nativeCall(nativeConfirmArgs(), 'ask-req'));
+  const confirmed = foldState(reqBound, nativeResult('ask-req', { answers: [{ id: 'decision', selected: ['确认通过 (pass)'] }] }));
+  assert.equal(confirmed.phase, 'requirements_confirmed');
+  const revisePending = applyAction(confirmed, { action: 'request_design_confirm' }, 'call-design');
+  const reviseBound = foldState(revisePending, nativeCall(nativeConfirmArgs(), 'ask-design'));
+  const revised = foldState(reviseBound, nativeResult('ask-design', { answers: [{ id: 'decision', selected: ['需要修改 (revise)'] }] }));
+  assert.equal(revised.phase, 'requirements_confirmed');
+  assert.equal(revised.pendingCard, null);
+  const cancelPending = applyAction(confirmed, { action: 'request_cancel' }, 'call-cancel');
+  const cancelArgs = { questions: [{ id: 'decision', question: '取消？', options: [{ label: '继续当前工作流 (revise)' }, { label: '确认取消工作流 (pass)' }] }] };
+  const cancelBound = foldState(cancelPending, nativeCall(cancelArgs, 'ask-cancel'));
+  const cancelled = foldState(cancelBound, nativeResult('ask-cancel', { answers: [{ id: 'decision', selected: ['确认取消工作流 (pass)'] }] }));
+  assert.equal(cancelled.phase, 'cancelled');
+  assert.equal(cancelled.active, false);
+});
+
+test('PTC 子调用路径的原生 ask_user_question 同样折叠推进', () => {
+  const shown = alignmentCardShown();
+  const start = { type: 'tool/ptc-dispatch-start', data: { subCallId: 'sub-ask', name: 'ask_user_question', arguments: nativeAlignmentArgs() } };
+  const bound = foldState(shown, start);
+  assert.equal(bound.pendingCard.nativeCallId, 'sub-ask');
+  const result = {
+    type: 'tool/ptc-dispatch', data: {
+      subCallId: 'sub-ask', name: 'ask_user_question',
+      content: [{ type: 'text', text: JSON.stringify({ answers: [{ id: 'q1', selected: ['方案B'] }] }) }],
+    },
+  };
+  const draft = foldState(bound, result);
+  assert.equal(draft.phase, 'requirements_draft');
+  assert.equal(draft.pendingCard, null);
+});
+
+test('describePhase 在原生降级环境指向 ask_user_question', () => {
+  const activated = foldState(blankState(), ACTIVATE);
+  assert.ok(describePhase(activated, { askTool: ASK_TOOL_NATIVE }).next.includes('ask_user_question'));
+  const shown = alignmentCardShown();
+  assert.ok(describePhase(shown, { askTool: ASK_TOOL_NATIVE }).next.includes('ask_user_question'));
+  assert.ok(describePhase(shown, { askTool: ASK_TOOL_DEEP_PTC }).next.includes('ask_user'));
+  const done = foldState(designConfirmed(), gateCall('finish', 'call-finish'));
+  assert.equal(done.active, true);
+  assert.ok(describePhase(done).next.includes('用户关闭'));
+});
+
+test('原生 timed 提问返回 pending 时保留待确认卡，延迟回答消息推进阶段', () => {
+  const shown = alignmentCardShown();
+  const bound = foldState(shown, nativeCall(nativeAlignmentArgs(), 'timed-ask'));
+  const pending = foldState(bound, nativeResult('timed-ask', { pending: true, callId: 'timed-ask', message: 'pending' }));
+  assert.equal(pending.pendingCard.nativeCallId, 'timed-ask');
+  assert.equal(pending.phase, 'alignment');
+  assert.ok(Object.is(foldState(pending, nativeReply('other-call', [{ id: 'q1', selected: ['方案A'] }])), pending));
+  assert.ok(Object.is(foldState(pending, { type: 'user/message', data: { source: { kind: 'user-question-reply', callId: 'timed-ask' }, content: [{ type: 'text', text: 'not-json' }] } }), pending));
+  const draft = foldState(pending, nativeReply('timed-ask', [{ id: 'q1', selected: ['方案A'] }]));
+  assert.equal(draft.phase, 'requirements_draft');
+  assert.equal(draft.pendingCard, null);
+  const reqPending = applyAction(draft, { action: 'request_requirements_confirm' }, 'call-req');
+  const reqBound = foldState(reqPending, nativeCall(nativeConfirmArgs(), 'timed-req'));
+  const reqWaiting = foldState(reqBound, nativeResult('timed-req', { pending: true, callId: 'timed-req', message: 'pending' }));
+  assert.equal(reqWaiting.pendingCard.nativeCallId, 'timed-req');
+  const revised = foldState(reqWaiting, nativeReply('timed-req', [{ id: 'decision', selected: ['需要修改 (revise)'] }]));
+  assert.equal(revised.phase, 'requirements_draft');
+  assert.equal(revised.pendingCard, null);
+});
+
+test('PTC 子调用 timed pending 结果保留卡片并由延迟回答推进', () => {
+  const shown = alignmentCardShown();
+  const start = { type: 'tool/ptc-dispatch-start', data: { subCallId: 'sub-timed', name: 'ask_user_question', arguments: nativeAlignmentArgs() } };
+  const bound = foldState(shown, start);
+  const pending = foldState(bound, {
+    type: 'tool/ptc-dispatch', data: {
+      subCallId: 'sub-timed', name: 'ask_user_question',
+      content: [{ type: 'text', text: JSON.stringify({ pending: true, callId: 'sub-timed', message: 'pending' }) }],
+    },
+  });
+  assert.equal(pending.pendingCard.nativeCallId, 'sub-timed');
+  assert.equal(pending.phase, 'alignment');
+  const draft = foldState(pending, nativeReply('sub-timed', [{ id: 'q1', selected: ['方案B'] }]));
+  assert.equal(draft.phase, 'requirements_draft');
+  assert.equal(draft.pendingCard, null);
+});
+
+test('validateNativeAskStructure 要求推荐选项排在前', () => {
+  const confirm = { questions: [{ id: 'decision', question: '确认？', options: [{ label: '需要修改 (revise)' }, { label: '确认通过 (pass)' }] }] };
+  assert.ok(validateNativeAskStructure('requirements_confirm', confirm).some(issue => issue.includes('pass 标记的推荐项放在前面')));
+  const cancel = { questions: [{ id: 'decision', question: '取消？', options: [{ label: '确认取消工作流 (pass)' }, { label: '继续当前工作流 (revise)' }] }] };
+  assert.ok(validateNativeAskStructure('cancel', cancel).some(issue => issue.includes('revise 标记的推荐项放在前面')));
+  const validCancel = { questions: [{ id: 'decision', question: '取消？', options: [{ label: '继续当前工作流 (revise)' }, { label: '确认取消工作流 (pass)' }] }] };
+  assert.deepEqual(validateNativeAskStructure('cancel', validCancel), []);
+});
+
+test('compaction 成功后重置 contextKey 以便下一步重新注入当前阶段上下文', () => {
+  const aligned = foldState(foldState(blankState(), ACTIVATE), phaseContextMessage('alignment', 1));
+  assert.equal(aligned.contextKey, '1:alignment');
+  const compacted = foldState(aligned, { type: 'compaction/end', data: { compactionId: 'c1', turn: null } });
+  assert.equal(compacted.contextKey, '');
+  assert.equal(foldState(compacted, phaseContextMessage('alignment', 1)).contextKey, '1:alignment');
+  assert.ok(Object.is(foldState(aligned, { type: 'compaction/end', data: { compactionId: 'c1', turn: null, error: 'failed' } }), aligned));
+  const blank = blankState();
+  assert.ok(Object.is(foldState(blank, { type: 'compaction/end', data: { compactionId: 'c1', turn: null } }), blank));
+});
+
+test('design_confirmed 存在待确认取消卡时 next 提示待确认问题', () => {
+  const pending = applyAction(designConfirmed(), { action: 'request_cancel' }, 'call-cancel');
+  const info = describePhase(pending, { askTool: ASK_TOOL_NATIVE });
+  assert.ok(info.next.includes('待确认问题（cancel）'));
+  assert.ok(info.next.includes('ask_user_question'));
+  assert.ok(!info.next.includes('完成后调用 workflow_gate finish'));
 });

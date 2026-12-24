@@ -22,7 +22,8 @@ description: "工程化项目文档编写与软件代码实现工作流：需求
 - 所有阶段都遵循先确认再执行、先文档再实现、写入范围隔离、证据先于结论的规则。
 - 文档存放在工作区的 .engineering-workflow 目录下，没有时创建目录；不同任务对应的一套文档应存放在该目录下的不同子目录。
 - 强制门禁：DSH 插件 `engineering-workflow-gate` 通过会话界面上的「工程化工作流」开关控制门禁。开关打开时强制加载本技能并自动激活门禁，推进会话阶段；如果本技能已经在本会话加载过，则不重复加载。开关关闭只放开门禁，不剪裁已经加载的技能内容。若本技能被直接加载而开关未打开，门禁不会激活，应提示用户打开界面开关。
-- 需求对齐、需求规格确认、设计/实现方案确认三个节点必须调用 `workflow_gate` 取得卡片 ID，再调用 `ask_user`（问题卡）向用户发问并等待用户真实作答；不得跳过、不得用聊天文字代替卡片、不得自行声称已确认或复用旧卡回答。
+- 模型不得自行关闭工作流开关：`finish` 只把阶段标记为 `completed`，开关保持开启，由用户手动关闭。进入每个阶段时插件会注入一条简短的阶段上下文（当前阶段、允许范围与下一步）；被门禁拒绝时按拒绝原因补齐对应节点，不要尝试关闭开关或绕过门禁。
+- 需求对齐、需求规格确认、设计/实现方案确认三个节点必须调用 `workflow_gate` 取得卡片 ID 或参数模板，再调用当前可用的提问工具向用户发问并等待用户真实作答；通常使用 Deep PTC 的 `ask_user` 问题卡，环境没有问题时自动降级使用 DSH 原生 `ask_user_question`（以 `workflow_gate` 返回的 `askTool` 为准，参数使用返回的 `askUser`）。不得跳过、不得用聊天文字代替卡片、不得自行声称已确认或复用旧卡回答。
 - 只有需求规格确认与设计/实现方案确认两次用户选择“确认通过”后，才允许执行落地实施（写源码/配置、派发子代理与团队任务）。
 - 工具调用被门禁拒绝时，按拒绝原因回到对应节点调用 `workflow_gate` 补齐确认，不得尝试绕过门禁。
 
@@ -34,34 +35,34 @@ description: "工程化项目文档编写与软件代码实现工作流：需求
 
 1. 用户提供用户需求；打开会话界面上的「工程化工作流」开关（或由用户执行 `/workflow-gate on`）：强制加载本技能并自动激活门禁（阶段 `alignment`）；
 2. 主代理调用 `workflow_gate({ action: 'begin', topic })` 启动工作流，topic 为本次任务的短名；工具返回需求对齐卡 ID 与填写要求；
-3. 主代理用返回的卡片 ID 调用 `ask_user` 发出需求对齐问题，每题给出可选项与推荐项，等待用户回答；
+3. 主代理按返回的 `askTool` 调用提问工具发出需求对齐问题（Deep PTC `ask_user` 使用返回的卡片 ID；原生 `ask_user_question` 使用返回的 `askUser.questions`），每题给出可选项与推荐项，等待用户回答；
 4. 用户回答后门禁进入 `requirements_draft`；主代理编写需求规格文档 `requirements-<topic>.md`；
-5. 主代理调用 `workflow_gate({ action: 'request_requirements_confirm' })` 取得需求确认卡参数，调用 `ask_user` 请用户确认（选项包含“确认通过”“需要修改”，推荐“确认通过”）并等待作答；
+5. 主代理调用 `workflow_gate({ action: 'request_requirements_confirm' })` 取得需求确认卡参数，按 `askTool` 调用提问工具请用户确认（选项包含“确认通过”“需要修改”，推荐“确认通过”；原生模板用 label 中的 `pass` / `revise` 标记）并等待作答；
    - 用户选择“确认通过”（`pass`）→ 门禁进入 `requirements_confirmed`；
    - 用户选择“需要修改”（`revise`）→ 阶段退回 `requirements_draft`，修订需求规格后重新申请确认卡；
 6. 主代理编写设计/实现说明文档 `design-<topic>-01.md`；
-7. 主代理调用 `workflow_gate({ action: 'request_design_confirm' })` 取得设计确认卡参数，调用 `ask_user` 请用户确认并等待作答；
+7. 主代理调用 `workflow_gate({ action: 'request_design_confirm' })` 取得设计确认卡参数，按 `askTool` 调用提问工具请用户确认并等待作答；
    - 用户选择“确认通过”（`pass`）→ 门禁进入 `design_confirmed`；
    - 用户选择“需要修改”（`revise`）→ 阶段退回 `requirements_confirmed`，修订设计后重新申请确认卡；
 8. 仅当阶段为 `design_confirmed`（需求规格与设计/实现两项确认均通过）后，主代理拆分任务、派发团队并落地实施；
 9. 主代理审查、测试并验收团队提交的工作结果；
-10. 主代理向用户汇报，完成后调用 `workflow_gate({ action: 'finish' })` 结束当前工作流。
+10. 主代理向用户汇报，完成后调用 `workflow_gate({ action: 'finish' })` 标记工作流完成（阶段 `completed`，全部工具放行，开关保持开启，由用户手动关闭）。
 
-需要中止工作流时调用 `workflow_gate({ action: 'request_cancel' })` 并发送确认卡，只有用户在卡片上选择“确认取消”（`pass`）才结束工作流；无权自行取消。
+需要中止工作流时调用 `workflow_gate({ action: 'request_cancel' })` 并发送确认卡，只有用户在卡片上选择“确认取消”（`pass`）才结束工作流；无权自行取消或关闭开关。
 
 ### 需求规格说明
 
 #### 入口检查
 
 1. 把用户请求转成任务卡，记录目标、约束与验收标准。引用用户原话，或标明推断项。
-2. 调用 `workflow_gate({ action: 'begin', topic })` 获取需求对齐卡 ID 与填写要求。
-3. 用 `ask_user` 发送需求对齐问题卡（使用返回的卡片 ID），对范围、保留项、删除项、交付形式和验收标准逐项提问；每个问题给出可选项和推荐项；等待用户真实回答。
+2. 调用 `workflow_gate({ action: 'begin', topic })` 获取需求对齐卡 ID、当前 `askTool` 与填写要求。
+3. 按 `askTool` 发送需求对齐问题卡（使用返回的卡片 ID 或 `askUser.questions`），对范围、保留项、删除项、交付形式和验收标准逐项提问；每个问题给出可选项和推荐项；等待用户真实回答。
 4. 用户回答前不得写入需求规格文档；门禁会拒绝 `alignment` 阶段的文件写入。
 
 #### 产出
 
 - 用户回答需求对齐卡后，写入 `requirements-<topic>.md` 文档，内容不限。
-- 写完后调用 `workflow_gate({ action: 'request_requirements_confirm' })`，并把返回的卡片参数交给 `ask_user` 发起确认卡。
+- 写完后调用 `workflow_gate({ action: 'request_requirements_confirm' })`，并把返回的卡片参数交给当前提问工具（`askTool`）发起确认卡。
 
 #### 完成标准
 
@@ -74,14 +75,14 @@ description: "工程化项目文档编写与软件代码实现工作流：需求
 #### 入口检查
 
 1. 需求规格已确认（阶段为 `requirements_confirmed`）。
-2. 存在待确认项时先调用 `workflow_gate({ action: 'request_alignment' })` 取得新卡片再用 `ask_user` 提问，不得复用旧卡回答。
+2. 存在待确认项时先调用 `workflow_gate({ action: 'request_alignment' })` 取得新卡片再按 `askTool` 提问，不得复用旧卡回答。
 3. 每个问题提供选项和推荐项，收到回答后再写设计。
 
 #### 产出
 
 - 写入 `design-<topic>-N.md` 文档，内容不限。
 - 当同一个需求规格对应多个模块时，可拆分多个设计文档，文档号 N 从 01 开始。
-- 写完后调用 `workflow_gate({ action: 'request_design_confirm' })`，并把返回的卡片参数交给 `ask_user` 发起确认卡。
+- 写完后调用 `workflow_gate({ action: 'request_design_confirm' })`，并把返回的卡片参数交给当前提问工具（`askTool`）发起确认卡。
 
 #### 完成标准
 
