@@ -10,27 +10,33 @@
 | `lib/state.js` | 纯状态机：`blankState`、`parseState`、`foldState`、`applyAction`、`describePhase`、`validateCardStructure` 与常量 |
 | `lib/guard.js` | 纯守卫：`evaluateGuard(exec, readState)`、`extractPatchPaths(input)`、`validatePendingAskUser(exec, card)` |
 | `lib/paths.js` | cwd 解析、topic 校验、路径规范化与工作流文档目录归属判断 |
+| `lib/skill-install.js` | 随插件内附技能：`ensureWorkflowSkill` 检测用户技能根目录，缺失时把 `skill/SKILL.md` 写入 `$DSH_HOME/skills/engineering-workflow/SKILL.md`，已存在不覆盖 |
+| `skill/SKILL.md` | 插件附带的 `engineering-workflow` 技能原文档（与 `/root/.dsh/skills/engineering-workflow/SKILL.md` 同步维护） |
+| `LICENSE` | MIT 许可 |
 | `cordis.patch.yml` | bundle patch：`- insert: - id: engineering-workflow-gate / name: dsh-engineering-workflow-gate` |
 | `package.json` | `type: module`、`main: index.js`、`exports`（`.`/`./cordis.patch.yml`/`./package.json`）、`dsh.bundle.patch`、`scripts.test` |
 | `tests/state.test.js` | 状态机：激活、动作、show/answered/unanswered/dismiss、revise 退回、旧卡回答不推进、完整流程 |
 | `tests/guard.test.js` | 守卫：各阶段写入范围、apply_patch 路径、子代理/团队工具、嵌套调用、ask_user 参数校验、拒绝文案 |
 | `tests/plugin.test.js` | 插件接线：假 ctx/假 session 验证 `apply` 注册、`workflow_gate` 执行、守卫分派、投影按会话隔离 |
+| `tests/skill-install.test.js` | 技能自动安装：缺失时写入内附技能、已存在不覆盖、`~/.agents` 根检测、`apply` 触发安装 |
 
 ## 约束（不要违反）
 
-- 零第三方依赖：只用 `node:` 内置模块（生产代码目前仅 `node:path`；测试用 `node:test`、`node:assert/strict`）。
+- 零第三方依赖：只用 `node:` 内置模块（生产代码仅 `node:path`、`node:fs`、`node:os`、`node:url`；测试用 `node:test`、`node:assert/strict`）。
 - 不导入任何 DSH 内部包（`@deepseek-ai/*`、`dsh-*`）：本地 link 插件在 profile 里解析不到官方模块。
 - 工具定义必须是普通对象（不能 import `defineTool`），含 `name`、`resident: true`、`description`、`parameters`、`output: { schema, render }`、`execute`。
 - 不修改 `/root/.dsh/skills/engineering-workflow/SKILL.md` 或 profile；安装由主代理经 `plugin_manager` 执行，不手工编辑 profile。
 - 投影状态必须是纯 JSON，`foldState`/`applyAction` 同步且纯：不关心的事件必须 `return state`（同一引用，`Object.is`）。
 - 守卫同步、只读内存状态，不做文件系统 I/O。
+- 技能自动安装只在 `apply(ctx)` 启动时执行一次：检测 `$DSH_HOME/skills` 与 `$DSH_AGENTS_HOME/skills` 下的目录包 `engineering-workflow/SKILL.md` 或扁平 `engineering-workflow.md`；任一存在即返回 `exists`，不覆盖；都不存在才复制内附 `skill/SKILL.md` 到 `$DSH_HOME/skills/engineering-workflow/SKILL.md`；失败只 `logger.warn` 不阻断插件。
+- 更新技能内容时同时更新 `/root/.dsh/skills/engineering-workflow/SKILL.md` 与插件内 `skill/SKILL.md`，保持两份一致；发版前用 `cmp` 校验。
 
 ## 命令
 
 在 `/home/dsh/engineering-workflow-gate` 下：
 
 - 测试：`node --test tests/*.test.js`（等价 `npm test`）。
-- 语法检查：`node --check index.js lib/state.js lib/guard.js lib/paths.js`。
+- 语法检查：`node --check index.js lib/state.js lib/guard.js lib/paths.js lib/skill-install.js`。
 - 安装（主代理执行）：`plugin_manager({ action: 'install_bundle', target: '/home/dsh/engineering-workflow-gate' })`。
 
 ## 关键不变量
