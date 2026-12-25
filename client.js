@@ -1,4 +1,4 @@
-// dsh-engineering-workflow-gate 浏览器半：会话输入区下方的工程化工作流门禁开关。
+// dsh-engineering-workflow-gate 浏览器半：会话输入卡片上方左侧的工程化门禁开关。
 // 只通过宿主命令 /workflow-gate on|off 切换状态，并从会话投影 wire 视图读取开关状态。
 window.__ModuleLoader__.load({
   id: 'dsh-engineering-workflow-gate',
@@ -6,13 +6,12 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const NS = 'engineering-workflow-gate';
-    const SLOT = 'conversation.composer.dock';
-    const HERO_OPTIONS_SLOT = 'conversation.hero.options';
+    const INPUT_DOCK_SLOT = 'conversation.input.dock';
     const COMMAND_VIEW_SLOT = 'conversation.chat.commandview';
     const PROJECTION = 'engineeringWorkflowGate';
 
     const zh = {
-      label: '工程化工作流',
+      label: '工程化',
       hint: '打开后强制加载 engineering-workflow 技能并进入门禁流程；关闭只放开门禁，不剪裁已加载的技能内容。',
       onStatus: '已开启 · {phase}',
       offStatus: '已关闭',
@@ -21,7 +20,7 @@ window.__ModuleLoader__.load({
       commandFailed: '命令失败',
     };
     const en = {
-      label: 'Engineering workflow',
+      label: 'Engineering',
       hint: 'On forces the engineering-workflow skill and enters the gate flow; off only releases the gate and keeps loaded skill content.',
       onStatus: 'On · {phase}',
       offStatus: 'Off',
@@ -33,7 +32,7 @@ window.__ModuleLoader__.load({
     const COMMAND_VIEW_CSS = '[data-chat-flow-kind="command"]:has(.ewfg-command-hidden){display:none!important;}'
       + '.ewfg-command-error{font-size:12px;line-height:18px;color:var(--dsw-alias-state-danger-primary,#c0392b);white-space:pre-wrap;}';
     const CSS = [
-      '.ewfg-row{display:flex;align-items:center;gap:8px;padding:2px 4px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,inherit);}',
+      '.ewfg-row{box-sizing:border-box;flex:none;display:flex;align-items:center;justify-content:flex-start;gap:8px;width:100%;margin:0;padding:2px calc(var(--dsh-composer-side-clearance,8px) + 4px) 2px calc(var(--dsh-composer-side-clearance,8px) + max(0px, (100% - var(--dsh-composer-side-clearance,8px) - var(--dsh-composer-side-clearance,8px) - var(--dsh-composer-card-max-width,912px)) / 2) + 4px);font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,inherit);}',
       '.ewfg-label{color:var(--dsw-alias-label-secondary,inherit);}',
       '.ewfg-status{color:var(--dsw-alias-label-tertiary,inherit);}',
       '.ewfg-status.is-on{color:var(--dsw-alias-brand-primary,inherit);}',
@@ -125,15 +124,13 @@ window.__ModuleLoader__.load({
             if (typeof execute !== 'function') return Promise.resolve({ ok: false, error: { message: 'remote commands are unavailable' } });
             return execute(sessionId, `/workflow-gate ${rawInput}`, []);
           };
-          for (const name of [SLOT, HERO_OPTIONS_SLOT]) {
-            child.slots.inject(name, () => child.slots.register({
-              name,
-              id: 'engineering-workflow-gate',
-              order: 90,
-              locale: NS,
-              inject: () => ({ runGateCommand }),
-            }, GateSwitch));
-          }
+          child.slots.inject(INPUT_DOCK_SLOT, () => child.slots.register({
+            name: INPUT_DOCK_SLOT,
+            id: 'engineering-workflow-gate',
+            order: 90,
+            locale: NS,
+            inject: () => ({ runGateCommand }),
+          }, GateSwitch));
         });
       },
     };

@@ -38,6 +38,14 @@ function flatten(node) {
   return [node, ...(node.children ?? []).flatMap(flatten)];
 }
 
+function makeTranslator(catalog) {
+  return (key, vars) => {
+    const text = catalog[key] ?? String(key);
+    if (vars === undefined) return text;
+    return text.replace(/\{(\w+)\}/g, (_, name) => String(vars[name] ?? ''));
+  };
+}
+
 function createFakeContext() {
   const calls = { execute: [], locale: null, slots: [] };
   const execute = async (...args) => { calls.execute.push(args); return { ok: true, value: { commandId: 'cmd', result: { kind: 'success' } } }; };
@@ -61,7 +69,7 @@ function createFakeContext() {
   return { ctx, calls };
 }
 
-test('client bundle 声明插件、注册新会话选项区与会话输入区开关并接入 /workflow-gate 命令', async () => {
+test('client bundle 声明插件、在输入卡片上方注册开关并接入 /workflow-gate 命令', async () => {
   const config = loadClientBundle();
   assert.equal(config.id, 'dsh-engineering-workflow-gate');
   const { react, reset } = createFakeReact();
@@ -74,7 +82,13 @@ test('client bundle 声明插件、注册新会话选项区与会话输入区开
   plugin.apply(ctx);
   assert.equal(calls.locale.ns, 'engineering-workflow-gate');
   assert.deepEqual(Object.keys(calls.locale.catalog.zh).sort(), Object.keys(calls.locale.catalog.en).sort());
-  assert.equal(calls.slots.length, 3);
+  assert.equal(calls.locale.catalog.zh.label, '工程化');
+  assert.equal(calls.locale.catalog.en.label, 'Engineering');
+  assert.equal(calls.slots.length, 2);
+  assert.deepEqual(calls.slots.map(slot => slot.definition.name).sort(), [
+    'conversation.chat.commandview',
+    'conversation.input.dock',
+  ]);
   const commandRowSlot = calls.slots.find(slot => slot.definition.name === 'conversation.chat.commandview');
   assert.ok(commandRowSlot);
   assert.equal(commandRowSlot.definition.key, 'workflow-gate');
@@ -89,36 +103,43 @@ test('client bundle 声明插件、注册新会话选项区与会话输入区开
   assert.ok(errorNodes.some(node => node.type === 'span' && node.props.className === 'ewfg-command-error'
     && node.children.includes('用法：/workflow-gate on 或 /workflow-gate off')));
   assert.ok(!errorNodes.some(node => node?.props?.className === 'ewfg-command-hidden'));
-  const { definition, component } = calls.slots.find(slot => slot.definition.name === 'conversation.composer.dock');
-  assert.equal(definition.name, 'conversation.composer.dock');
+  const { definition, component } = calls.slots.find(slot => slot.definition.name === 'conversation.input.dock');
+  assert.equal(definition.name, 'conversation.input.dock');
   assert.equal(definition.id, 'engineering-workflow-gate');
   assert.equal(definition.order, 90);
   assert.equal(definition.locale, 'engineering-workflow-gate');
-  const heroDefinition = calls.slots.find(slot => slot.definition.name === 'conversation.hero.options');
-  assert.ok(heroDefinition, '新会话 hero 选项区必须注册工程化工作流开关');
-  assert.equal(heroDefinition.definition.id, 'engineering-workflow-gate');
-  assert.equal(heroDefinition.definition.order, 90);
-  assert.equal(heroDefinition.definition.locale, 'engineering-workflow-gate');
-  assert.equal(heroDefinition.component, component);
 
   const injected = definition.inject();
   const props = {
     sessionId: 'session-1',
     useProjection: key => { assert.equal(key, 'engineeringWorkflowGate'); return { active: false, phase: 'inactive', phaseLabel: '未激活', skillLoaded: false }; },
-    t: (key, vars) => vars === undefined ? key : `${key}:${JSON.stringify(vars)}`,
+    t: makeTranslator(calls.locale.catalog.zh),
     ...injected,
   };
   reset();
   const tree = component(props);
   const nodes = flatten(tree);
+  const styleNode = nodes.find(node => node.type === 'style');
+  assert.ok(String(styleNode.children[0]).includes('--dsh-composer-card-max-width'));
+  assert.ok(String(styleNode.children[0]).includes('--dsh-composer-side-clearance'));
+  assert.ok(String(styleNode.children[0]).includes('width:100%;margin:0;'));
+  assert.ok(String(styleNode.children[0]).includes('max(0px, (100%'));
+  assert.ok(nodes.some(node => node.type === 'span' && node.props.className === 'ewfg-label' && node.children.includes('工程化')));
+  assert.ok(nodes.some(node => node.type === 'span' && node.props.className === 'ewfg-status' && node.children.includes('已关闭')));
   const button = nodes.find(node => node.type === 'button');
   assert.ok(button);
   assert.equal(button.props.role, 'switch');
   assert.equal(button.props['aria-checked'], false);
+  assert.equal(button.props['aria-label'], '工程化');
   assert.equal(button.props.disabled, false);
   button.props.onClick();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(JSON.stringify(calls.execute), JSON.stringify([['session-1', '/workflow-gate on', []]]));
+
+  reset();
+  const enNodes = flatten(component({ ...props, t: makeTranslator(calls.locale.catalog.en) }));
+  assert.ok(enNodes.some(node => node.type === 'span' && node.props.className === 'ewfg-label' && node.children.includes('Engineering')));
+  assert.equal(enNodes.find(node => node.type === 'button').props['aria-label'], 'Engineering');
 });
 
 test('开关按投影状态显示已开启，点击发送 /workflow-gate off', async () => {
@@ -127,19 +148,19 @@ test('开关按投影状态显示已开启，点击发送 /workflow-gate off', a
   const plugin = config.factory(() => react);
   const { ctx, calls } = createFakeContext();
   plugin.apply(ctx);
-  const { definition, component } = calls.slots.find(slot => slot.definition.name === 'conversation.composer.dock');
+  const { definition, component } = calls.slots.find(slot => slot.definition.name === 'conversation.input.dock');
   const injected = definition.inject();
   const props = {
     sessionId: 'session-2',
     useProjection: () => ({ active: true, phase: 'alignment', phaseLabel: '需求对齐', skillLoaded: true }),
-    t: (key, vars) => vars === undefined ? key : `${key}:${JSON.stringify(vars)}`,
+    t: makeTranslator(calls.locale.catalog.zh),
     ...injected,
   };
   reset();
   const nodes = flatten(component(props));
   const button = nodes.find(node => node.type === 'button');
   assert.equal(button.props['aria-checked'], true);
-  assert.ok(nodes.some(node => node.type === 'span' && node.children.includes('onStatus:{"phase":"需求对齐"}')));
+  assert.ok(nodes.some(node => node.type === 'span' && node.props.className === 'ewfg-status is-on' && node.children.includes('已开启 · 需求对齐')));
   button.props.onClick();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(JSON.stringify(calls.execute), JSON.stringify([['session-2', '/workflow-gate off', []]]));
@@ -155,7 +176,7 @@ test('宿主命令失败时显示错误文案，命令不可用时开关禁用',
     return callback({ remote: { commands: { execute: failing } }, slots: ctx.slots });
   };
   plugin.apply(ctx);
-  const { definition, component } = calls.slots.find(slot => slot.definition.name === 'conversation.composer.dock');
+  const { definition, component } = calls.slots.find(slot => slot.definition.name === 'conversation.input.dock');
   const injected = definition.inject();
   const props = {
     sessionId: 'session-3',
