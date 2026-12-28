@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { apply, gateCommandResult, inject, name } from '../index.js';
-import { blankState, foldState } from '../lib/state.js';
+import { apply, askUserTemplate, gateCommandResult, inject, instructionsFor, name, parseGateCommand } from '../index.js';
+import { ASK_TOOL_DEEP_PTC, ASK_TOOL_NATIVE, blankState, foldState } from '../lib/state.js';
 
 const ROOT = '/workspace/project';
 const SESSION = { id: 'session-1', header: { cwd: ROOT } };
@@ -141,7 +141,7 @@ async function callGate(harness, action, callId, extra = {}, session = SESSION) 
   return harness.tool().execute(args, { ...execOf('workflow_gate', args, callId), agent: { session } });
 }
 
-test('apply 注册投影、workflow_gate 工具与守卫，并在释放时调用 disposer', async () => {
+test('apply 注册投影、workflow_gate 工具、命令与守卫，并在释放时调用 disposer', async () => {
   const harness = createHarness();
   assert.equal(name, 'engineering-workflow-gate');
   assert.deepEqual(inject, ['tools', 'sessionProjections', 'commands', 'skills']);
@@ -150,15 +150,16 @@ test('apply 注册投影、workflow_gate 工具与守卫，并在释放时调用
   assert.equal(harness.registered.definitions.length, 1);
   const definition = harness.definition();
   assert.equal(definition.key, 'engineeringWorkflowGate');
-  assert.equal(definition.stateVersion, 3);
+  assert.equal(definition.stateVersion, 4);
   assert.equal(typeof definition.stateSchema.parse, 'function');
-  assert.equal(definition.apply, foldState);
+  assert.deepEqual(definition.apply(blankState(), switchEvent('on')), foldState(blankState(), switchEvent('on')));
   assert.equal(typeof definition.wire.viewSchema.parse, 'function');
   assert.equal(typeof definition.wire.view, 'function');
   assert.equal(definition.wire.summary, false);
   assert.deepEqual(definition.init(SESSION.header, 0), blankState());
   assert.deepEqual(definition.stateSchema.parse(blankState()), blankState());
   assert.throws(() => definition.stateSchema.parse({ v: 1 }));
+  assert.throws(() => definition.stateSchema.parse({ ...blankState(), v: 3 }));
   assert.throws(() => definition.stateSchema.parse(null));
 
   assert.equal(harness.registered.tools.length, 1);
@@ -167,16 +168,21 @@ test('apply 注册投影、workflow_gate 工具与守卫，并在释放时调用
   assert.equal(tool.resident, true);
   assert.equal(typeof tool.execute, 'function');
   assert.equal(typeof tool.output.render, 'function');
+  assert.ok(tool.description.includes('rework'));
+  assert.ok(tool.description.includes('裁剪'));
   assert.deepEqual(tool.parameters.required, ['action']);
-  assert.deepEqual(tool.parameters.properties.action.enum, ['status', 'begin', 'request_alignment', 'request_requirements_confirm', 'request_design_confirm', 'request_cancel', 'finish']);
+  assert.deepEqual(tool.parameters.properties.action.enum, ['status', 'begin', 'request_alignment', 'request_requirements_confirm', 'request_design_confirm', 'advance', 'rework', 'finish']);
   assert.equal(typeof tool.parameters.properties.topic.description, 'string');
 
   assert.equal(harness.registered.guards.length, 1);
   assert.equal(typeof harness.guard(), 'function');
   assert.equal(harness.registered.commands.length, 1);
   assert.equal(harness.registered.commands[0].name, 'workflow-gate');
+  assert.equal(harness.registered.commands[0].input.hint, 'on | off | cancel | trim <design|coding|review>=<on|off>');
   assert.equal(typeof harness.registered.commands[0].handler, 'function');
   assert.equal(harness.registered.preSteps.length, 1);
+  assert.deepEqual(parseGateCommand(' TRIM DESIGN=OFF CODING=ON '), { type: 'trim', changes: { design: false, coding: true } });
+  assert.equal(parseGateCommand('maybe'), null);
 
   assert.deepEqual(harness.registered.effects.map(entry => entry.label), [
     'engineering-workflow-gate: projection',
@@ -205,6 +211,8 @@ test('workflow_gate status：未激活会话返回 inactive 且不被守卫拦�
   assert.equal(result.action, 'status');
   assert.equal(result.active, false);
   assert.equal(result.phase, 'inactive');
+  assert.deepEqual(result.trim, { design: true, coding: true, review: true });
+  assert.ok(result.stageConfig.includes('已启用 需求阶段、设计阶段、编码阶段、审核阶段、验收阶段'));
   assert.equal(result.pendingCard, null);
   assert.equal(result.askUser, null);
   assert.ok(result.message.includes('未激活'));
@@ -231,9 +239,7 @@ test('workflow_gate begin 结合投影折叠返回对齐卡与 ask_user 模板',
   assert.ok(result.next.includes(ALIGNMENT_CARD));
   assert.ok(result.message.includes(ALIGNMENT_CARD));
 
-  // 工具返回的 ask_user 模板本身通过守卫校验
   assert.equal(harness.guard()(execOf('ask_user', result.askUser, 'call-ask')), undefined);
-  // 守卫此刻拒绝写需求规格文档
   const denial = harness.guard()(execOf('write', { file_path: '.engineering-workflow/gate/requirements-gate.md', content: 'x' }, 'call-write'));
   assert.equal(denial.info.code, 'EWF_GATE_DENIED');
   assert.ok(denial.reason.includes('当前阶段 alignment'));
@@ -257,11 +263,22 @@ test('workflow_gate 拒绝非法动作：错误包含当前阶段、被拒动作
     return true;
   });
 
-  // 伪造确认动作（AC5）：投影不推进，工具报错
-  const fake = { action: 'confirm' };
-  harness.feed(toolCall('workflow_gate', 'call-fake', fake));
-  assert.equal(harness.stateOf().phase, 'alignment');
-  await assert.rejects(() => harness.tool().execute(fake, execOf('workflow_gate', fake, 'call-fake')), /拒绝动作 confirm/);
+  for (const action of ['confirm', 'cancel', 'request_cancel', 'trim']) {
+    const fake = { action };
+    const callId = `call-fake-${action}`;
+    harness.feed(toolCall('workflow_gate', callId, fake));
+    assert.equal(harness.stateOf().phase, 'alignment');
+    await assert.rejects(() => harness.tool().execute(fake, execOf('workflow_gate', fake, callId)), new RegExp(`拒绝动作 ${action}`));
+  }
+
+  // 阶段不合法的高级动作：advance / rework / finish 在 alignment 均被拒绝
+  for (const action of ['advance', 'rework', 'finish']) {
+    const args = { action };
+    const callId = `call-early-${action}`;
+    harness.feed(toolCall('workflow_gate', callId, args));
+    assert.equal(harness.stateOf().phase, 'alignment');
+    await assert.rejects(() => harness.tool().execute(args, { ...execOf('workflow_gate', args, callId), agent: { session: SESSION } }), new RegExp(`拒绝动作 ${action}`));
+  }
 
   // 事件尚未被折叠（callId 不匹配）时同样拒绝
   await assert.rejects(() => harness.tool().execute(wrong, execOf('workflow_gate', wrong, 'call-not-logged')), /拒绝动作 request_requirements_confirm/);
@@ -273,7 +290,7 @@ test('workflow_gate 拒绝非法动作：错误包含当前阶段、被拒动作
   await assert.rejects(() => harness.tool().execute(badBegin, execOf('workflow_gate', badBegin, 'call-bad-begin')), /拒绝动作 begin/);
 });
 
-test('完整工作流经插件：折叠顺序、卡片模板、守卫分派与最终放行（AC1-AC4/AC8）', async () => {
+test('完整工作流经插件：五阶段推进、回退、卡片模板、守卫分派、rework 与 finish 自动新对齐', async () => {
   const harness = createHarness();
   await apply(harness.ctx);
   harness.start();
@@ -281,15 +298,16 @@ test('完整工作流经插件：折叠顺序、卡片模板、守卫分派与�
   const guard = harness.guard();
 
   const begun = await callGate(harness, 'begin', 'call-begin', { topic: 'gate' });
-  // 对齐卡已展示但未回答：写需求规格文档被拒绝（AC1）
+  assert.equal(begun.pendingCard.id, ALIGNMENT_CARD);
   harness.feed(showCard(ALIGNMENT_CARD, 10, alignmentBody()));
   assert.equal(harness.stateOf().pendingCard.shownRev, 10);
   assert.ok(guard(execOf('write', { file_path: '.engineering-workflow/gate/requirements-gate.md', content: 'x' }, 'w1'))?.reason.includes('当前阶段 alignment'));
+  assert.ok(guard(execOf('subagent', { description: 'x', prompt: 'y' }, 's0'))?.info.code === 'EWF_GATE_DENIED');
 
   // 用户回答对齐卡 → requirements_draft
   harness.feed(answered(ALIGNMENT_CARD, 10, { q1: 'a' }));
   assert.equal(harness.stateOf().phase, 'requirements_draft');
-  const requirementsPath = `.engineering-workflow/gate/requirements-gate.md`;
+  const requirementsPath = '.engineering-workflow/gate/requirements-gate.md';
   assert.equal(guard(execOf('write', { file_path: requirementsPath, content: 'x' }, 'w2')), undefined);
   assert.ok(guard(execOf('write', { file_path: '.engineering-workflow/gate/design-gate-01.md', content: 'x' }, 'w3'))?.info.code === 'EWF_GATE_DENIED');
   assert.ok(guard(execOf('write', { file_path: 'src/index.js', content: 'x' }, 'w4'))?.reason.includes('request_requirements_confirm'));
@@ -300,6 +318,8 @@ test('完整工作流经插件：折叠顺序、卡片模板、守卫分派与�
   assert.equal(req.askUser.questions[0].id, 'decision');
   assert.equal(req.askUser.questions[0].recommended, 'pass');
   assert.deepEqual(req.askUser.questions[0].options.map(option => option.value), ['pass', 'revise']);
+  assert.ok(req.askUser.subtitle.includes('按启用阶段'));
+  assert.ok(req.instructions.some(line => line.includes('自动跳过裁剪阶段')));
   assert.equal(guard(execOf('ask_user', req.askUser, 'call-ask-req')), undefined);
   assert.ok(guard(execOf('ask_user', { ...req.askUser, questions: [{ ...req.askUser.questions[0], recommended: 'revise' }] }, 'call-ask-bad'))?.info.code === 'EWF_GATE_DENIED');
 
@@ -309,44 +329,89 @@ test('完整工作流经插件：折叠顺序、卡片模板、守卫分派与�
   assert.equal(harness.stateOf().phase, 'requirements_draft');
   assert.ok(guard(execOf('write', { file_path: 'src/index.js', content: 'x' }, 'w5'))?.reason.includes('当前阶段 requirements_draft'));
 
-  // 重新申请并展示、回答 pass → requirements_confirmed
+  // 重新申请并展示、回答 pass → design_draft（自动进入设计阶段）
   const req2 = await callGate(harness, 'request_requirements_confirm', 'call-req-2');
   assert.equal(req2.pendingCard.id, 'ewf-1-requirements_confirm-3');
   harness.feed(showCard('ewf-1-requirements_confirm-3', 21, confirmBody()));
-  // 旧卡回答（rev 20、旧 id）不推进
   harness.feed(answered(REQUIREMENTS_CARD, 20, { decision: 'pass' }));
   assert.equal(harness.stateOf().phase, 'requirements_draft');
   harness.feed(answered('ewf-1-requirements_confirm-3', 21, { decision: 'pass' }));
-  assert.equal(harness.stateOf().phase, 'requirements_confirmed');
+  assert.equal(harness.stateOf().phase, 'design_draft');
   assert.equal(guard(execOf('write', { file_path: '.engineering-workflow/gate/design-gate-01.md', content: 'x' }, 'w6')), undefined);
   assert.ok(guard(execOf('write', { file_path: 'src/index.js', content: 'x' }, 'w7'))?.reason.includes('request_design_confirm'));
   assert.ok(guard(execOf('subagent', { description: 'x', prompt: 'y' }, 'call-sub'))?.info.code === 'EWF_GATE_DENIED');
 
-  // 申请设计确认卡并回答 pass → design_confirmed
+  // 设计确认卡 pass → coding
   const design = await callGate(harness, 'request_design_confirm', 'call-design');
   assert.equal(design.pendingCard.id, 'ewf-1-design_confirm-4');
+  assert.ok(guard(execOf('write', { file_path: 'src/index.js', content: 'x' }, 'w7b'))?.reason.includes('ewf-1-design_confirm-4'));
   harness.feed(showCard('ewf-1-design_confirm-4', 30, confirmBody()));
   harness.feed(answered('ewf-1-design_confirm-4', 30, { decision: 'pass' }));
-  assert.equal(harness.stateOf().phase, 'design_confirmed');
+  assert.equal(harness.stateOf().phase, 'coding');
   assert.equal(guard(execOf('write', { file_path: 'src/index.js', content: 'x' }, 'w8')), undefined);
   assert.equal(guard(execOf('subagent', { description: 'x', prompt: 'y' }, 'call-sub-2')), undefined);
+  assert.equal(guard(execOf('team_task_create', { subject: 'x', description: 'y' }, 'call-team-2')), undefined);
+
+  // 编码完成 advance → reviewing；审核不通过 rework → coding；再 advance → reviewing → acceptance
+  const toReview = await callGate(harness, 'advance', 'call-adv-review');
+  assert.equal(toReview.phase, 'reviewing');
+  assert.ok(toReview.next.includes('advance'));
+  assert.ok(toReview.next.includes('rework'));
+  assert.equal(guard(execOf('write', { file_path: 'src/index.js', content: 'x' }, 'w9')), undefined);
+  assert.equal(guard(execOf('subagent', { description: 'x', prompt: 'y' }, 'call-sub-3')), undefined);
+
+  const backToCoding = await callGate(harness, 'rework', 'call-rework-1');
+  assert.equal(backToCoding.phase, 'coding');
+  assert.deepEqual(harness.stateOf().lastAction, { callId: 'call-rework-1', action: 'rework' });
+  assert.ok(backToCoding.message.includes('已退回'));
+  assert.ok(backToCoding.next.includes('advance'));
+
+  await callGate(harness, 'advance', 'call-adv-review-2');
+  const toAcceptance = await callGate(harness, 'advance', 'call-adv-accept');
+  assert.equal(toAcceptance.phase, 'acceptance');
+  assert.ok(toAcceptance.next.includes('finish'));
+  assert.ok(toAcceptance.next.includes('rework'));
+  assert.equal(guard(execOf('write', { file_path: 'src/index.js', content: 'x' }, 'w10')), undefined);
+
+  // 验收不通过 rework → coding；再推进到 acceptance 并 finish
+  const reworkAcceptance = await callGate(harness, 'rework', 'call-rework-2');
+  assert.equal(reworkAcceptance.phase, 'coding');
+  await callGate(harness, 'advance', 'call-adv-review-3');
+  await callGate(harness, 'advance', 'call-adv-accept-2');
+  assert.equal(harness.stateOf().phase, 'acceptance');
 
   const done = await callGate(harness, 'finish', 'call-finish');
-  assert.equal(done.phase, 'completed');
+  assert.equal(done.phase, 'alignment');
   assert.equal(done.active, true);
-  assert.ok(done.instructions[0].includes('模型不能关闭门禁开关'));
-  assert.ok(done.instructions[0].includes('/workflow-gate off'));
-  assert.equal(guard(execOf('write', { file_path: 'src/index.js', content: 'x' }, 'w9')), undefined);
+  assert.equal(done.topic, '');
+  assert.equal(harness.stateOf().phase, 'alignment');
+  assert.equal(harness.stateOf().workflowSeq, 2);
+  assert.equal(harness.stateOf().pendingCard, null);
+  assert.deepEqual(harness.stateOf().lastAction, { callId: 'call-finish', action: 'finish' });
+  assert.ok(done.message.includes('工作流已完成并自动进入新一轮需求对齐'));
+  assert.ok(done.message.includes('workflowSeq=2'));
+  assert.ok(done.message.includes('开关保持开启'));
+  assert.ok(done.instructions[0].includes('自动进入新一轮需求对齐'));
+  assert.ok(done.instructions[0].includes('可直接调用 begin'));
+  assert.ok(done.instructions[0].includes('只有用户可关闭开关或取消工作流'));
+  // finish 后回到新一轮 alignment，守卫重新拦截写入与派发
+  assert.ok(guard(execOf('write', { file_path: 'src/index.js', content: 'x' }, 'w11'))?.reason.includes('当前阶段 alignment'));
+  assert.ok(guard(execOf('subagent', { description: 'x', prompt: 'y' }, 'call-sub-4'))?.info.code === 'EWF_GATE_DENIED');
+
+  // 可以直接开始下一轮（新卡片 ID 使用 workflowSeq 2）
+  const nextRound = await callGate(harness, 'begin', 'call-begin-2', { topic: 'gate' });
+  assert.equal(nextRound.pendingCard.id, 'ewf-2-alignment-1');
 
   // 持久化后经 stateSchema 恢复仍可继续折叠
   const persisted = JSON.parse(JSON.stringify(harness.stateOf()));
   assert.deepEqual(harness.definition().stateSchema.parse(persisted), harness.stateOf());
-  assert.ok(Object.is(harness.feed(ACTIVATE), harness.stateOf()));
+  const beforeRepeat = harness.stateOf();
+  assert.ok(Object.is(harness.feed(ACTIVATE), beforeRepeat));
   const off = harness.feed(switchEvent('off'));
   assert.equal(off.active, false);
   const reactivated = harness.feed(ACTIVATE);
   assert.equal(reactivated.phase, 'alignment');
-  assert.equal(reactivated.workflowSeq, 2);
+  assert.equal(reactivated.workflowSeq, 3);
 });
 
 test('PTC 子调用事件按 subCallId 折叠并驱动工具执行', async () => {
@@ -375,14 +440,10 @@ test('投影按会话隔离：未打开开关的普通会话不受拦截（AC7�
 
   const guard = harness.guard();
   const writeArgs = { file_path: 'src/index.js', content: 'x' };
-  // 工作流会话：alignment 阶段拒绝
-
   const denied = guard({ ...execOf('write', writeArgs, 'w1'), agent: { session: workflowSession } });
   assert.equal(denied.info.code, 'EWF_GATE_DENIED');
-  // 普通会话：未激活，放行
   assert.equal(guard({ ...execOf('write', writeArgs, 'w2'), agent: { session: plainSession } }), undefined);
   assert.equal(guard({ ...execOf('subagent', { description: 'x', prompt: 'y' }, 's2'), agent: { session: plainSession } }), undefined);
-  // 折叠普通会话的无关事件不影响工作流会话状态
   const before = harness.stateOf(workflowSession);
   harness.feed({ type: 'tool/call', data: { callId: 'c1', name: 'write', arguments: JSON.stringify(writeArgs) } }, plainSession);
   assert.equal(harness.stateOf(workflowSession), before);
@@ -408,7 +469,6 @@ test('注册的守卫通过 readState 读取投影状态并分派各类工具', 
   assert.ok(guard(execOf('team_task_create', { subject: 'x', description: 'y' }, 't1')).reason.includes('team_task_create'));
   assert.equal(guard(execOf('team_task_list', {}, 't2')), undefined);
 
-  // 对齐卡模板已通过校验；缺少推荐项的自拟对齐问题被拒绝
   const begun = harness.stateOf().pendingCard.id;
   const template = harness.tool().output.render({}, { ok: true });
   assert.ok(template.length === 1);
@@ -420,14 +480,63 @@ test('注册的守卫通过 readState 读取投影状态并分派各类工具', 
   assert.ok(askDenied.reason.includes(begun));
 });
 
-test('/workflow-gate 命令只接受 on / off，切换成功不输出 UI 文案', async () => {
+test('/workflow-gate 命令解析 on/off/cancel/trim 并校验状态可执行时机', async () => {
   const harness = createHarness();
   await apply(harness.ctx);
+  harness.start();
   const command = harness.registered.commands[0];
+  const agent = { session: SESSION };
+  const USAGE = '用法：/workflow-gate on | off | cancel | trim <design|coding|review>=<on|off>';
+
+  // 语法校验（未传 agent 时只做语法判断）
   assert.deepEqual(command.handler({ rawInput: ' on' }), { kind: 'success' });
   assert.deepEqual(command.handler({ rawInput: ' off' }), { kind: 'success' });
-  assert.equal(command.handler({ rawInput: ' maybe' }).kind, 'error');
-  assert.equal(gateCommandResult('').kind, 'error');
+  assert.deepEqual(command.handler({ rawInput: ' cancel' }), { kind: 'success' });
+  assert.deepEqual(command.handler({ rawInput: ' trim design=off' }), { kind: 'success' });
+  assert.deepEqual(command.handler({ rawInput: ' maybe' }), { kind: 'error', text: USAGE });
+  assert.deepEqual(gateCommandResult(''), { kind: 'error', text: USAGE });
+  assert.deepEqual(gateCommandResult('on extra'), { kind: 'error', text: USAGE });
+
+  // 未开启时 cancel 被拒绝，trim 允许；开启后 trim 被拒绝，cancel 允许
+  assert.deepEqual(command.handler({ rawInput: ' cancel', agent }), { kind: 'error', text: '当前没有进行中的工程化工作流，无法取消。' });
+  assert.deepEqual(command.handler({ rawInput: ' trim design=off', agent }), { kind: 'success' });
+  assert.deepEqual(command.handler({ rawInput: ' TRIM DESIGN=OFF CODING=ON', agent }), { kind: 'success' });
+  harness.feed(ACTIVATE);
+  assert.deepEqual(command.handler({ rawInput: ' trim design=off', agent }), { kind: 'error', text: '运行中不可修改裁剪项，请先关闭工作流开关。' });
+  assert.deepEqual(command.handler({ rawInput: ' cancel', agent }), { kind: 'success' });
+  harness.feed(switchEvent('cancel'));
+  assert.equal(harness.stateOf().phase, 'cancelled');
+  assert.deepEqual(command.handler({ rawInput: ' cancel', agent }), { kind: 'error', text: '当前没有进行中的工程化工作流，无法取消。' });
+  assert.deepEqual(command.handler({ rawInput: ' trim design=off', agent }), { kind: 'success' });
+  assert.deepEqual(command.handler({ rawInput: ' trim design=maybe', agent }), { kind: 'error', text: USAGE });
+  assert.deepEqual(command.handler({ rawInput: ' on', agent }), { kind: 'success' });
+
+  // 状态读取失败返回 error
+  const failingRead = gateCommandResult(' on', () => { throw new Error('projection missing'); }, agent);
+  assert.equal(failingRead.kind, 'error');
+  assert.ok(failingRead.text.includes('无法读取'));
+  const undefinedState = gateCommandResult(' cancel', () => undefined, agent);
+  assert.equal(undefinedState.kind, 'error');
+  assert.ok(undefinedState.text.includes('无法读取'));
+});
+
+test('command/run 先折叠再调用处理器：合法 cancel 返回 success，非进行中或重复 cancel 返回 error', async () => {
+  const harness = createHarness();
+  await apply(harness.ctx);
+  harness.start();
+  const agent = { session: SESSION };
+  const cancel = commandId => ({ type: 'command/run', data: { commandId, name: 'workflow-gate', args: ' cancel', source: { kind: 'user' } } });
+  // 未开启：折叠忽略（状态不变），处理器返回 error
+  harness.feed(cancel('cmd-cancel-0'));
+  assert.deepEqual(harness.registered.commands[0].handler({ rawInput: ' cancel', agent, commandId: 'cmd-cancel-0' }), { kind: 'error', text: '当前没有进行中的工程化工作流，无法取消。' });
+  harness.feed(ACTIVATE);
+  // 进行中：command/run 已折叠为 cancelled 后处理器才运行，仍应返回 success
+  harness.feed(cancel('cmd-cancel-1'));
+  assert.equal(harness.stateOf().phase, 'cancelled');
+  assert.deepEqual(harness.registered.commands[0].handler({ rawInput: ' cancel', agent, commandId: 'cmd-cancel-1' }), { kind: 'success' });
+  // 已取消后重复 cancel：折叠不再改变状态，处理器返回 error
+  harness.feed(cancel('cmd-cancel-2'));
+  assert.deepEqual(harness.registered.commands[0].handler({ rawInput: ' cancel', agent, commandId: 'cmd-cancel-2' }), { kind: 'error', text: '当前没有进行中的工程化工作流，无法取消。' });
 });
 
 test('开关关闭后守卫放行并保留 skillLoaded 标记，不裁剪已记录内容', async () => {
@@ -448,7 +557,7 @@ test('开关关闭后守卫放行并保留 skillLoaded 标记，不裁剪已记�
   assert.equal(harness.guard()(execOf('subagent', { description: 'x', prompt: 'y' }, 's2')), undefined);
 });
 
-test('开关打开且技能未加载时，agent/pre-step 注入一次技能内容并记录 skillLoaded', async () => {
+test('开关打开且技能未加载时，agent/pre-step 注入一次技能内容与含裁剪摘要的阶段上下文', async () => {
   const harness = createHarness();
   harness.registered.skill = {
     name: 'engineering-workflow',
@@ -464,7 +573,6 @@ test('开关打开且技能未加载时，agent/pre-step 注入一次技能内�
     async () => ({ kind: 'enter', messages: [] }),
   );
 
-  // 开关未打开：不注入也不查询技能
   let decision = await step([{ source: { kind: 'user' }, content: [{ type: 'text', text: '你好' }] }]);
   assert.deepEqual(decision.messages, []);
   assert.equal(harness.registered.skillLookups.length, 0);
@@ -484,6 +592,7 @@ test('开关打开且技能未加载时，agent/pre-step 注入一次技能内�
   assert.ok(context.content[0].text.includes('当前阶段 alignment'));
   assert.ok(context.content[0].text.includes('workflow_gate begin'));
   assert.ok(context.content[0].text.includes('不要自行关闭工作流开关'));
+  assert.ok(context.content[0].text.includes('阶段配置：已启用 需求阶段、设计阶段、编码阶段、审核阶段、验收阶段；已裁剪 无。'));
   assert.equal(harness.registered.skillLookups.length, 1);
   assert.equal(harness.registered.skillLookups[0].name, 'engineering-workflow');
   assert.equal(harness.registered.skillLookups[0].options.cwd, ROOT);
@@ -571,6 +680,7 @@ test('没有 Deep PTC 问题卡时自动降级 ask_user_question（模板、指�
   assert.equal(req.askUser.questions[0].id, 'decision');
   assert.ok(req.askUser.questions[0].options.some(option => /pass/i.test(option.label)));
   assert.ok(req.askUser.questions[0].options.some(option => /revise/i.test(option.label)));
+  assert.ok(req.instructions.some(line => line.includes('自动跳过裁剪阶段')));
   assert.equal(guard(execOf('ask_user_question', req.askUser, 'ask-req')), undefined);
   const invalidConfirm = guard(execOf('ask_user_question', { questions: [{ id: 'decision', question: '确认？', options: [{ label: '确认' }] }] }, 'ask-req-bad'));
   assert.ok(invalidConfirm?.reason.includes('pass'));
@@ -580,5 +690,36 @@ test('没有 Deep PTC 问题卡时自动降级 ask_user_question（模板、指�
     type: 'tool/result',
     data: { message: { toolCallId: 'ask-req', content: [{ type: 'text', text: JSON.stringify({ answers: [{ id: 'decision', selected: ['确认通过 (pass)'] }] }) }] } },
   });
-  assert.equal(harness.stateOf().phase, 'requirements_confirmed');
+  assert.equal(harness.stateOf().phase, 'design_draft');
+
+  const design = await callGate(harness, 'request_design_confirm', 'call-design');
+  assert.equal(design.askUser.id, undefined);
+  assert.equal(design.pendingCard.id, 'ewf-1-design_confirm-3');
+  harness.feed(toolCall('ask_user_question', 'ask-design', design.askUser));
+  harness.feed({
+    type: 'tool/result',
+    data: { message: { toolCallId: 'ask-design', content: [{ type: 'text', text: JSON.stringify({ answers: [{ id: 'decision', selected: ['确认通过 (pass)'] }] }) }] } },
+  });
+  assert.equal(harness.stateOf().phase, 'coding');
+});
+
+test('确认卡模板与指引移除取消卡并说明自动跳过裁剪阶段', () => {
+  for (const askTool of [ASK_TOOL_DEEP_PTC, ASK_TOOL_NATIVE]) {
+    assert.equal(askUserTemplate('cancel', 'ewf-1-cancel-2', askTool), null);
+    assert.deepEqual(instructionsFor('cancel', 'ewf-1-cancel-2', askTool), []);
+    const reqTemplate = askUserTemplate('requirements_confirm', REQUIREMENTS_CARD, askTool);
+    if (askTool === ASK_TOOL_NATIVE) {
+      assert.ok(reqTemplate.questions[0].options[0].label.includes('pass'));
+      assert.ok(instructionsFor('requirements_confirm', REQUIREMENTS_CARD, askTool).some(line => line.includes('自动跳过裁剪阶段')));
+      assert.ok(instructionsFor('requirements_confirm', REQUIREMENTS_CARD, askTool).some(line => line.includes('requirements_draft')));
+      assert.ok(instructionsFor('design_confirm', DESIGN_CARD, askTool).some(line => line.includes('design_draft')));
+    } else {
+      assert.ok(reqTemplate.subtitle.includes('按启用阶段'));
+      assert.ok(reqTemplate.subtitle.includes('自动跳过裁剪阶段'));
+      assert.ok(instructionsFor('requirements_confirm', REQUIREMENTS_CARD, askTool).some(line => line.includes('requirements_draft')));
+      assert.ok(instructionsFor('design_confirm', DESIGN_CARD, askTool).some(line => line.includes('design_draft')));
+    }
+  }
+  assert.equal(askUserTemplate('unknown', 'x', ASK_TOOL_DEEP_PTC), null);
+  assert.deepEqual(instructionsFor('unknown', 'x', ASK_TOOL_NATIVE), []);
 });

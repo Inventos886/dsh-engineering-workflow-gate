@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   createSkillInjector, hasWorkflowSkillMessage, renderWorkflowSkillContent, userRequestedWorkflowSkill,
 } from '../lib/skill-inject.js';
+import { phaseContextText } from '../lib/phase-context.js';
 import { ASK_TOOL_DEEP_PTC, ASK_TOOL_NATIVE } from '../lib/state.js';
 
 const SKILL = {
@@ -12,12 +13,13 @@ const SKILL = {
   resourceBase: { kind: 'directory', path: '/root/.dsh/skills/engineering-workflow' },
   content: '# 工程化工作流\n正文',
 };
+const ALL_ENABLED = { design: true, coding: true, review: true };
 const signal = new AbortController().signal;
 
 function makeInjector(overrides = {}) {
   const calls = { next: 0, load: 0, warnings: [] };
   const readState = overrides.readState ?? (() => ({
-    active: true, phase: 'alignment', skillLoaded: false, workflowSeq: 1, contextKey: '1:alignment',
+    active: true, phase: 'alignment', skillLoaded: false, workflowSeq: 1, contextKey: '1:alignment', trim: { ...ALL_ENABLED },
   }));
   const loadSkill = overrides.loadSkill ?? (async () => SKILL);
   const injector = createSkillInjector({
@@ -69,17 +71,28 @@ test('开关打开且未加载时注入一条技能消息，保留已有消息�
   assert.ok(injected.content[0].text.includes('# 工程化工作流'));
 });
 
-test('开关未打开、技能已加载或阶段不在受控阶段时不注入', async () => {
+test('开关未打开、技能已加载、已取消或非 active 阶段不注入（含阶段上下文 key 已匹配）', async () => {
   for (const state of [
-    { active: false, phase: 'inactive', skillLoaded: false, workflowSeq: 0, contextKey: '0:inactive' },
-    { active: true, phase: 'alignment', skillLoaded: true, workflowSeq: 1, contextKey: '1:alignment' },
-    { active: true, phase: 'design_confirmed', skillLoaded: false, workflowSeq: 1, contextKey: '1:design_confirmed' },
-    { active: true, phase: 'completed', skillLoaded: false, workflowSeq: 1, contextKey: '1:completed' },
+    { active: false, phase: 'inactive', skillLoaded: false, workflowSeq: 0, contextKey: '0:inactive', trim: { ...ALL_ENABLED } },
+    { active: true, phase: 'alignment', skillLoaded: true, workflowSeq: 1, contextKey: '1:alignment', trim: { ...ALL_ENABLED } },
+    { active: true, phase: 'cancelled', skillLoaded: false, workflowSeq: 1, contextKey: '1:cancelled', trim: { ...ALL_ENABLED } },
+    { active: true, phase: 'inactive', skillLoaded: false, workflowSeq: 1, contextKey: '1:inactive', trim: { ...ALL_ENABLED } },
   ]) {
     const { run, calls } = makeInjector({ readState: () => state });
     const { decision } = await run();
-    assert.deepEqual(decision.messages, []);
-    assert.equal(calls.load, 0);
+    assert.deepEqual(decision.messages, [], state.phase);
+    assert.equal(calls.load, 0, state.phase);
+  }
+});
+
+test('active 的 coding/reviewing/acceptance 阶段技能未加载时也会注入技能', async () => {
+  for (const phase of ['coding', 'reviewing', 'acceptance']) {
+    const state = { active: true, phase, skillLoaded: false, workflowSeq: 1, contextKey: `1:${phase}`, trim: { ...ALL_ENABLED } };
+    const { run, calls } = makeInjector({ readState: () => state });
+    const { decision } = await run();
+    assert.equal(calls.load, 1, phase);
+    assert.equal(decision.messages.length, 1, phase);
+    assert.deepEqual(decision.messages[0].source, { kind: 'skill-invocation', name: 'engineering-workflow', form: 'instructions' }, phase);
   }
 });
 
@@ -130,8 +143,8 @@ test('消息检测辅助函数只认 engineering-workflow', () => {
   assert.equal(userRequestedWorkflowSkill([{ source: { kind: 'skill-invocation' }, content: [{ type: 'text', text: '/engineering-workflow' }] }]), false);
 });
 
-test('进入新阶段时注入一条阶段上下文，原生降级环境提示 ask_user_question', async () => {
-  const state = { active: true, phase: 'requirements_draft', skillLoaded: true, workflowSeq: 1, contextKey: '1:alignment' };
+test('进入新阶段时注入一条阶段上下文（含阶段配置摘要），原生降级环境提示 ask_user_question', async () => {
+  const state = { active: true, phase: 'requirements_draft', skillLoaded: true, workflowSeq: 1, contextKey: '1:alignment', trim: { ...ALL_ENABLED } };
   const { run, calls } = makeInjector({ readState: () => state, resolveAskTool: () => ASK_TOOL_NATIVE });
   const { decision } = await run();
   assert.equal(calls.load, 0);
@@ -143,6 +156,7 @@ test('进入新阶段时注入一条阶段上下文，原生降级环境提示 a
   assert.ok(message.content[0].text.includes('request_requirements_confirm'));
   assert.ok(message.content[0].text.includes('ask_user_question'));
   assert.ok(message.content[0].text.includes('不要自行关闭工作流开关'));
+  assert.ok(message.content[0].text.includes('阶段配置：已启用 需求阶段、设计阶段、编码阶段、审核阶段、验收阶段；已裁剪 无。'));
 
   const again = await makeInjector({ readState: () => state }).run({ messages: [message] }, { kind: 'enter', messages: [message] });
   assert.deepEqual(again.decision.messages, [message]);
@@ -151,12 +165,60 @@ test('进入新阶段时注入一条阶段上下文，原生降级环境提示 a
   const next = await makeInjector({ readState: () => nextState }).run({}, { kind: 'enter', messages: [message] });
   assert.equal(next.decision.messages.length, 2);
   assert.equal(next.decision.messages[1].source.phase, 'requirements_confirmed');
-  assert.ok(next.decision.messages[1].content[0].text.includes('ask_user'));
+  assert.ok(next.decision.messages[1].content[0].text.includes('workflow_gate status'));
+  assert.ok(!next.decision.messages[1].content[0].text.includes('request_design_confirm'));
+});
+
+test('阶段上下文按 state.trim 输出启用与裁剪阶段摘要（所有阶段均带摘要）', () => {
+  const trimmed = { design: false, coding: false, review: true };
+  const expected = '阶段配置：已启用 需求阶段、审核阶段、验收阶段；已裁剪 设计阶段、编码阶段。';
+  for (const phase of ['inactive', 'alignment', 'requirements_draft', 'requirements_confirmed', 'design_draft', 'coding', 'reviewing', 'acceptance', 'cancelled']) {
+    const text = phaseContextText({ phase, trim: trimmed });
+    assert.ok(text.includes(expected), `${phase} should include stage summary: ${text}`);
+  }
+  const allOff = phaseContextText({ phase: 'coding', trim: { design: false, coding: false, review: false } });
+  assert.ok(allOff.includes('阶段配置：已启用 需求阶段、验收阶段；已裁剪 设计阶段、编码阶段、审核阶段。'));
+  assert.ok(allOff.includes('workflow_gate advance'));
+  const reviewing = phaseContextText({ phase: 'reviewing', trim: { design: true, coding: true, review: true } });
+  assert.ok(reviewing.includes('workflow_gate advance'));
+  assert.ok(reviewing.includes('workflow_gate rework'));
+  const acceptance = phaseContextText({ phase: 'acceptance', trim: { design: true, coding: true, review: true } });
+  assert.ok(acceptance.includes('workflow_gate finish'));
+  assert.ok(acceptance.includes('workflow_gate rework'));
+  // 缺省 trim 视为全部启用
+  assert.ok(phaseContextText({ phase: 'inactive' }).includes('阶段配置：已启用 需求阶段、设计阶段、编码阶段、审核阶段、验收阶段；已裁剪 无。'));
+});
+
+test('阶段上下文注入携带裁剪配置与原生 askTool 提示', async () => {
+  const state = {
+    active: true, phase: 'design_draft', skillLoaded: true, workflowSeq: 1, contextKey: '1:requirements_draft',
+    trim: { design: true, coding: false, review: false },
+  };
+  const { run } = makeInjector({ readState: () => state, resolveAskTool: () => ASK_TOOL_NATIVE });
+  const { decision } = await run();
+  assert.equal(decision.messages.length, 1);
+  const text = decision.messages[0].content[0].text;
+  assert.ok(text.includes('阶段配置：已启用 需求阶段、设计阶段、验收阶段；已裁剪 编码阶段、审核阶段。'));
+  assert.ok(text.includes('request_design_confirm'));
+  assert.ok(text.includes('ask_user_question'));
+});
+
+test('finish 自动递增 workflowSeq 后注入新一轮 alignment 阶段上下文', async () => {
+  const state = { active: true, phase: 'alignment', skillLoaded: true, workflowSeq: 2, contextKey: '1:acceptance', trim: { design: false, coding: false, review: false } };
+  const { run, calls } = makeInjector({ readState: () => state });
+  const { decision } = await run();
+  assert.equal(calls.load, 0);
+  assert.equal(decision.messages.length, 1);
+  assert.deepEqual(decision.messages[0].source, { kind: 'engineering-workflow-phase', phase: 'alignment', workflowSeq: 2 });
+  const text = decision.messages[0].content[0].text;
+  assert.ok(text.includes('当前阶段 alignment'));
+  assert.ok(text.includes('workflow_gate begin'));
+  assert.ok(text.includes('阶段配置：已启用 需求阶段、验收阶段；已裁剪 设计阶段、编码阶段、审核阶段。'));
 });
 
 test('技能加载失败时仍注入阶段上下文', async () => {
   const { run, calls } = makeInjector({
-    readState: () => ({ active: true, phase: 'alignment', skillLoaded: false, workflowSeq: 1, contextKey: '0:inactive' }),
+    readState: () => ({ active: true, phase: 'alignment', skillLoaded: false, workflowSeq: 1, contextKey: '0:inactive', trim: { ...ALL_ENABLED } }),
     loadSkill: async () => { throw new Error('load failed'); },
   });
   const { decision } = await run();

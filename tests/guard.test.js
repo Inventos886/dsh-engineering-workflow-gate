@@ -2,16 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { ASK_TOOL_NATIVE, applyAction, blankState, foldState } from '../lib/state.js';
-import { evaluateGuard, extractPatchPaths, validatePendingAskUser, validatePendingNativeAskUser } from '../lib/guard.js';
+import { GATED_PHASES, evaluateGuard, extractPatchPaths, validatePendingAskUser, validatePendingNativeAskUser } from '../lib/guard.js';
 
 const CWD = '/workspace/project';
 const TOPIC = 'gate';
 const WORKFLOW_DIR = `${CWD}/.engineering-workflow/${TOPIC}`;
 
-const ACTIVATE = {
+const switchEvent = value => ({
   type: 'command/run',
-  data: { commandId: 'cmd-on', name: 'workflow-gate', args: ' on', source: { kind: 'user' } },
-};
+  data: { commandId: `cmd-${value}`, name: 'workflow-gate', args: ` ${value}`, source: { kind: 'user' } },
+});
+const ACTIVATE = switchEvent('on');
 const toolCall = (name, callId, args) => ({ type: 'tool/call', data: { callId, name, arguments: JSON.stringify(args) } });
 const gateCall = (action, callId, extra = {}) => toolCall('workflow_gate', callId, { action, ...extra });
 const ledger = data => ({ type: 'plugin:dsh-deep-ptc-mode/cards', data: { v: 2, ...data } });
@@ -22,7 +23,6 @@ const fold = (events, start = blankState()) => events.reduce((state, event) => f
 const ALIGNMENT_CARD = 'ewf-1-alignment-1';
 const REQUIREMENTS_CARD = 'ewf-1-requirements_confirm-2';
 const DESIGN_CARD = 'ewf-1-design_confirm-3';
-const CANCEL_CARD = 'ewf-1-cancel-2';
 
 const alignmentBody = () => ({
   kind: 'question', title: '需求对齐',
@@ -32,29 +32,29 @@ const confirmBody = () => ({
   kind: 'question', title: '确认',
   questions: [{ id: 'decision', prompt: '是否确认通过？', type: 'single', options: [{ value: 'pass', label: '确认通过' }, { value: 'revise', label: '需要修改' }], recommended: 'pass' }],
 });
-const cancelBody = () => ({
-  kind: 'question', title: '确认取消',
-  questions: [{ id: 'decision', prompt: '是否确认取消？', type: 'single', options: [{ value: 'pass', label: '确认取消工作流' }, { value: 'revise', label: '继续当前工作流' }], recommended: 'revise' }],
-});
 
-function activatedState() { return foldState(blankState(), ACTIVATE); }
-function alignmentState() {
-  return fold([ACTIVATE, gateCall('begin', 'call-begin', { topic: TOPIC }), showCard(ALIGNMENT_CARD, 10, alignmentBody())]);
-}
-function requirementsDraftState() { return fold([answered(ALIGNMENT_CARD, 10, { q1: 'a' })], alignmentState()); }
-function requirementsShownState() {
-  return fold([gateCall('request_requirements_confirm', 'call-req'), showCard(REQUIREMENTS_CARD, 20, confirmBody())], requirementsDraftState());
-}
-function requirementsConfirmedState() { return fold([answered(REQUIREMENTS_CARD, 20, { decision: 'pass' })], requirementsShownState()); }
-function designShownState() {
-  return fold([gateCall('request_design_confirm', 'call-design'), showCard(DESIGN_CARD, 30, confirmBody())], requirementsConfirmedState());
-}
-function designConfirmedState() { return fold([answered(DESIGN_CARD, 30, { decision: 'pass' })], designShownState()); }
-function completedState() { return foldState(designConfirmedState(), gateCall('finish', 'call-finish')); }
-function cancelledState() {
-  const pending = applyAction(requirementsDraftState(), { action: 'request_cancel' }, 'call-cancel');
-  return fold([showCard(CANCEL_CARD, 40, cancelBody()), answered(CANCEL_CARD, 40, { decision: 'pass' })], pending);
-}
+const activatedState = () => foldState(blankState(), ACTIVATE);
+const alignmentState = () => fold([
+  ACTIVATE,
+  gateCall('begin', 'call-begin', { topic: TOPIC }),
+  showCard(ALIGNMENT_CARD, 10, alignmentBody()),
+]);
+const requirementsDraftState = () => fold([answered(ALIGNMENT_CARD, 10, { q1: 'a' })], alignmentState());
+const requirementsShownState = () => fold([
+  gateCall('request_requirements_confirm', 'call-req'),
+  showCard(REQUIREMENTS_CARD, 20, confirmBody()),
+], requirementsDraftState());
+const designDraftState = () => fold([answered(REQUIREMENTS_CARD, 20, { decision: 'pass' })], requirementsShownState());
+const designShownState = () => fold([
+  gateCall('request_design_confirm', 'call-design'),
+  showCard(DESIGN_CARD, 30, confirmBody()),
+], designDraftState());
+const codingState = () => fold([answered(DESIGN_CARD, 30, { decision: 'pass' })], designShownState());
+const reviewingState = () => fold([gateCall('advance', 'call-advance-review')], codingState());
+const acceptanceState = () => fold([gateCall('advance', 'call-advance-accept')], reviewingState());
+const finishedState = () => fold([gateCall('finish', 'call-finish')], acceptanceState());
+const requirementsConfirmedState = () => ({ ...designDraftState(), phase: 'requirements_confirmed' });
+const cancelledState = () => foldState(requirementsDraftState(), switchEvent('cancel'));
 
 function execOf(name, args, overrides = {}) {
   return {
@@ -67,7 +67,6 @@ function execOf(name, args, overrides = {}) {
     ...overrides,
   };
 }
-const guardFor = state => exec => evaluateGuard(exec, () => state);
 function assertDenied(state, exec, ...needles) {
   const denial = evaluateGuard(exec, () => state);
   assert.ok(denial, `expected ${exec.name} to be denied`);
@@ -82,7 +81,8 @@ function assertAllowed(state, exec) {
   assert.equal(evaluateGuard(exec, () => state), undefined, `expected ${exec.name} to be allowed`);
 }
 
-test('未打开开关的普通会话不受拦截（AC7）', () => {
+test('GATED_PHASES 为四个受控阶段，未打开开关与已取消会话不受拦截（AC7）', () => {
+  assert.deepEqual([...GATED_PHASES], ['alignment', 'requirements_draft', 'requirements_confirmed', 'design_draft']);
   const state = blankState();
   assertAllowed(state, execOf('write', { file_path: 'src/index.js', content: '' }));
   assertAllowed(state, execOf('edit', { file_path: 'src/index.js', old_string: 'a', new_string: 'b' }));
@@ -93,11 +93,11 @@ test('未打开开关的普通会话不受拦截（AC7）', () => {
   assertAllowed(state, execOf('team_task_update', { task_id: 'task-1', action: 'claim' }));
   assertAllowed(state, execOf('ask_user', { id: 'any', title: 't', questions: [] }));
 
-  // 门禁关闭后的阶段（completed / cancelled）同样放行
-  assertAllowed(completedState(), execOf('write', { file_path: 'src/index.js', content: '' }));
-  assertAllowed(completedState(), execOf('subagent', { description: 'x', prompt: 'y' }));
-  assertAllowed(cancelledState(), execOf('write', { file_path: 'src/index.js', content: '' }));
-  assertAllowed(cancelledState(), execOf('team_task_create', { subject: 'x', description: 'y' }));
+  const cancelled = cancelledState();
+  assert.equal(cancelled.phase, 'cancelled');
+  assertAllowed(cancelled, execOf('write', { file_path: 'src/index.js', content: '' }));
+  assertAllowed(cancelled, execOf('subagent', { description: 'x', prompt: 'y' }));
+  assertAllowed(cancelled, execOf('team_task_create', { subject: 'x', description: 'y' }));
 });
 
 test('alignment 阶段禁写任何文件（AC1）', () => {
@@ -112,7 +112,6 @@ test('alignment 阶段禁写任何文件（AC1）', () => {
   assertDenied(state, execOf('apply_patch', { input: '*** Begin Patch\n*** Add File: .engineering-workflow/gate/requirements-gate.md\n+x\n*** End Patch' }), 'alignment', 'apply_patch', '需求对齐阶段禁止写入任何文件');
   assertDenied(state, execOf('apply_patch', { input: 'not a patch' }), 'alignment', 'apply_patch', '未解析出任何写入路径');
 
-  // 有 pending 对齐卡时，拒绝文案的下一步提示发送该卡
   const pending = alignmentState();
   assertDenied(pending, execOf('write', { file_path: '.engineering-workflow/gate/requirements-gate.md', content: 'x' }),
     '当前阶段 alignment', ALIGNMENT_CARD, 'ask_user');
@@ -156,40 +155,75 @@ test('requirements_draft 阶段只允许写入工作流文档目录内的非 des
   assertAllowed(state, execOf('team_task_get', { task_id: 'task-1' }));
 });
 
-test('requirements_confirmed 阶段允许写设计文档但拒绝写源码与派发（AC3）', () => {
+test('requirements_confirmed 阶段仅允许写工作流目录内文件并拒绝派发', () => {
   const state = requirementsConfirmedState();
+  assert.equal(state.phase, 'requirements_confirmed');
   assertAllowed(state, execOf('write', { file_path: '.engineering-workflow/gate/design-gate-01.md', content: 'x' }));
   assertAllowed(state, execOf('write', { file_path: '.engineering-workflow/gate/requirements-gate.md', content: 'x' }));
   assertAllowed(state, execOf('apply_patch', { input: '*** Begin Patch\n*** Add File: .engineering-workflow/gate/design-gate-01.md\n+x\n*** End Patch' }));
 
   assertDenied(state, execOf('write', { file_path: 'src/index.js', content: 'x' }),
-    '当前阶段 requirements_confirmed（需求规格已确认）', 'write', '目标不在工作流文档目录', 'request_design_confirm', '应完成的下一步');
-  assertDenied(state, execOf('edit', { file_path: 'src/index.js', old_string: 'a', new_string: 'b' }), 'requirements_confirmed', 'edit', 'request_design_confirm');
+    '当前阶段 requirements_confirmed（需求规格已确认）', 'write', '目标不在工作流文档目录', 'workflow_gate status', '应完成的下一步');
+  assertDenied(state, execOf('edit', { file_path: 'src/index.js', old_string: 'a', new_string: 'b' }), 'requirements_confirmed', 'edit', 'workflow_gate status');
   assertDenied(state, execOf('write', { file_path: '/tmp/outside.md', content: 'x' }), 'requirements_confirmed', 'write');
   assertDenied(state, execOf('apply_patch', { input: '*** Begin Patch\n*** Add File: .engineering-workflow/gate/design-gate-01.md\n+x\n*** Add File: src/index.js\n+y\n*** End Patch' }), 'apply_patch', '越界');
 
-  assertDenied(state, execOf('subagent', { description: 'x', prompt: 'y' }), 'requirements_confirmed', 'subagent', 'request_design_confirm');
+  assertDenied(state, execOf('subagent', { description: 'x', prompt: 'y' }), 'requirements_confirmed', 'subagent', 'workflow_gate status');
   assertDenied(state, execOf('subagent_fork', { description: 'x', prompt: 'y' }), 'requirements_confirmed', 'subagent_fork');
   assertDenied(state, execOf('team_task_create', { subject: 'x', description: 'y' }), 'requirements_confirmed', 'team_task_create');
   assertDenied(state, execOf('team_task_update', { task_id: 'task-1', action: 'claim' }), 'requirements_confirmed', 'team_task_update');
+});
+
+test('design_draft 阶段仅允许写工作流目录内文件并拒绝派发', () => {
+  const state = designDraftState();
+  assert.equal(state.phase, 'design_draft');
+  assertAllowed(state, execOf('write', { file_path: '.engineering-workflow/gate/design-gate-01.md', content: 'x' }));
+  assertAllowed(state, execOf('write', { file_path: '.engineering-workflow/gate/requirements-gate.md', content: 'x' }));
+  assertAllowed(state, execOf('edit', { file_path: '.engineering-workflow/gate/design-gate-01.md', old_string: 'a', new_string: 'b' }));
+  assertAllowed(state, execOf('apply_patch', { input: '*** Begin Patch\n*** Add File: .engineering-workflow/gate/design-gate-01.md\n+x\n*** End Patch' }));
+
+  assertDenied(state, execOf('write', { file_path: 'src/index.js', content: 'x' }),
+    '当前阶段 design_draft（设计/实现说明草稿）', 'write', '目标不在工作流文档目录', 'request_design_confirm', '应完成的下一步');
+  assertDenied(state, execOf('edit', { file_path: '/tmp/outside.md', old_string: 'a', new_string: 'b' }), 'design_draft', 'edit', 'request_design_confirm');
+  assertDenied(state, execOf('apply_patch', { input: '*** Begin Patch\n*** Add File: .engineering-workflow/gate/design-gate-01.md\n+x\n*** Add File: src/index.js\n+y\n*** End Patch' }), 'apply_patch', '越界');
+  assertDenied(state, execOf('subagent', { description: 'x', prompt: 'y' }), 'design_draft', 'subagent', 'request_design_confirm');
+  assertDenied(state, execOf('subagent_fork', { description: 'x', prompt: 'y' }), 'design_draft', 'subagent_fork');
+  assertDenied(state, execOf('team_task_create', { subject: 'x', description: 'y' }), 'design_draft', 'team_task_create');
+  assertDenied(state, execOf('team_task_update', { task_id: 'task-1', action: 'claim' }), 'design_draft', 'team_task_update');
 
   // 设计确认卡待回答时，写源码仍被拒绝且下一步提示发送设计确认卡
   const shown = designShownState();
-  assertDenied(shown, execOf('write', { file_path: 'src/index.js', content: 'x' }), 'requirements_confirmed', DESIGN_CARD, 'ask_user');
+  assertDenied(shown, execOf('write', { file_path: 'src/index.js', content: 'x' }), 'design_draft', DESIGN_CARD, 'ask_user');
+  assertAllowed(shown, execOf('write', { file_path: '.engineering-workflow/gate/design-gate-02.md', content: 'x' }));
 });
 
-test('design_confirmed 之后全部工具放行（AC4）', () => {
-  const state = designConfirmedState();
-  assertAllowed(state, execOf('write', { file_path: 'src/index.js', content: 'x' }));
-  assertAllowed(state, execOf('edit', { file_path: '/tmp/outside.md', old_string: 'a', new_string: 'b' }));
-  assertAllowed(state, execOf('apply_patch', { input: '*** Begin Patch\n*** Add File: src/index.js\n+x\n*** End Patch' }));
-  assertAllowed(state, execOf('subagent', { description: 'x', prompt: 'y' }));
-  assertAllowed(state, execOf('subagent_fork', { description: 'x', prompt: 'y' }));
-  assertAllowed(state, execOf('team_task_create', { subject: 'x', description: 'y' }));
-  assertAllowed(state, execOf('team_task_update', { task_id: 'task-1', action: 'claim' }));
+test('coding / reviewing / acceptance 阶段全部工具放行', () => {
+  for (const [label, state] of [['coding', codingState()], ['reviewing', reviewingState()], ['acceptance', acceptanceState()]]) {
+    assert.equal(state.phase, label);
+    assertAllowed(state, execOf('write', { file_path: 'src/index.js', content: 'x' }));
+    assertAllowed(state, execOf('edit', { file_path: '/tmp/outside.md', old_string: 'a', new_string: 'b' }));
+    assertAllowed(state, execOf('apply_patch', { input: '*** Begin Patch\n*** Add File: src/index.js\n+x\n*** End Patch' }));
+    assertAllowed(state, execOf('subagent', { description: 'x', prompt: 'y' }));
+    assertAllowed(state, execOf('subagent_fork', { description: 'x', prompt: 'y' }));
+    assertAllowed(state, execOf('team_task_create', { subject: 'x', description: 'y' }));
+    assertAllowed(state, execOf('team_task_update', { task_id: 'task-1', action: 'claim' }));
+    assertAllowed(state, execOf('ask_user', { id: 'general', title: '', questions: [] }));
+    assertAllowed(state, execOf('ask_user_question', { questions: [] }));
+  }
 });
 
-test('revise 退回后写设计文档与源码重新被拒绝（AC8 守卫侧）', () => {
+test('finish 自动进入新一轮 alignment 后守卫重新约束写入与派发', () => {
+  const state = finishedState();
+  assert.equal(state.phase, 'alignment');
+  assert.equal(state.active, true);
+  assert.equal(state.workflowSeq, 2);
+  assertDenied(state, execOf('write', { file_path: 'src/index.js', content: 'x' }), '当前阶段 alignment（需求对齐）', 'write', 'workflow_gate begin');
+  assertDenied(state, execOf('write', { file_path: '.engineering-workflow/gate/requirements-gate.md', content: 'x' }), 'alignment', '需求对齐阶段禁止写入任何文件');
+  assertDenied(state, execOf('subagent', { description: 'x', prompt: 'y' }), '当前阶段 alignment', 'subagent');
+  assertDenied(state, execOf('team_task_create', { subject: 'x', description: 'y' }), '当前阶段 alignment', 'team_task_create');
+});
+
+test('revise 退回后守卫恢复对应草稿阶段约束（AC8 守卫侧）', () => {
   const pending = applyAction(requirementsDraftState(), { action: 'request_requirements_confirm' }, 'call-req-2');
   const shown = foldState(pending, showCard('ewf-1-requirements_confirm-3', 21, confirmBody()));
   const stillDraft = foldState(shown, answered('ewf-1-requirements_confirm-3', 21, { decision: 'revise' }));
@@ -197,33 +231,35 @@ test('revise 退回后写设计文档与源码重新被拒绝（AC8 守卫侧）
   assertDenied(stillDraft, execOf('write', { file_path: '.engineering-workflow/gate/design-gate-02.md', content: 'x' }), 'requirements_draft', 'design-');
   assertDenied(stillDraft, execOf('write', { file_path: 'src/index.js', content: 'x' }), 'requirements_draft', 'write');
 
-  // 设计确认 revise 后回到 requirements_confirmed，写源码仍被拒绝
-  const designPending = applyAction(requirementsConfirmedState(), { action: 'request_design_confirm' }, 'call-design-2');
+  // 设计确认 revise 后回到 design_draft，仍只能写工作流目录内文件
+  const designPending = applyAction(designDraftState(), { action: 'request_design_confirm' }, 'call-design-2');
   assert.equal(designPending.pendingCard.id, 'ewf-1-design_confirm-3');
   const designShown = foldState(designPending, showCard('ewf-1-design_confirm-3', 31, confirmBody()));
-  const backToConfirmed = foldState(designShown, answered('ewf-1-design_confirm-3', 31, { decision: 'revise' }));
-  assert.equal(backToConfirmed.phase, 'requirements_confirmed');
-  assertAllowed(backToConfirmed, execOf('write', { file_path: '.engineering-workflow/gate/design-gate-03.md', content: 'x' }));
-  assertDenied(backToConfirmed, execOf('write', { file_path: 'src/index.js', content: 'x' }), 'requirements_confirmed', 'request_design_confirm');
+  const backToDraft = foldState(designShown, answered('ewf-1-design_confirm-3', 31, { decision: 'revise' }));
+  assert.equal(backToDraft.phase, 'design_draft');
+  assertAllowed(backToDraft, execOf('write', { file_path: '.engineering-workflow/gate/design-gate-03.md', content: 'x' }));
+  assertDenied(backToDraft, execOf('write', { file_path: 'src/index.js', content: 'x' }), 'design_draft', 'request_design_confirm');
 });
 
 test('run_code 内嵌子调用（带 parent）与子代理受同一门禁约束（AC6）', () => {
-  const nested = (name, args) => execOf(name, args, { callId: `call-run:ptc:1`, rootCallId: 'call-run', parent: { token: Symbol('parent'), host: undefined } });
+  const nested = (name, args) => execOf(name, args, { callId: 'call-run:ptc:1', rootCallId: 'call-run', parent: { token: Symbol('parent'), host: undefined } });
   const alignment = alignmentState();
   assertDenied(alignment, nested('write', { file_path: 'src/index.js', content: 'x' }), '当前阶段 alignment', 'write');
   assertDenied(alignment, nested('subagent', { description: 'x', prompt: 'y' }), '当前阶段 alignment', 'subagent');
-  const confirmed = requirementsConfirmedState();
-  assertDenied(confirmed, nested('write', { file_path: 'src/index.js', content: 'x' }), '当前阶段 requirements_confirmed', 'write');
-  assertDenied(confirmed, nested('team_task_update', { task_id: 'task-1', action: 'claim' }), 'requirements_confirmed', 'team_task_update');
-  const done = designConfirmedState();
-  assertAllowed(done, nested('write', { file_path: 'src/index.js', content: 'x' }));
-  assertAllowed(done, nested('subagent', { description: 'x', prompt: 'y' }));
+  const designed = designDraftState();
+  assertDenied(designed, nested('write', { file_path: 'src/index.js', content: 'x' }), '当前阶段 design_draft', 'write');
+  assertDenied(designed, nested('team_task_update', { task_id: 'task-1', action: 'claim' }), 'design_draft', 'team_task_update');
   const draft = requirementsDraftState();
   assertAllowed(draft, nested('write', { file_path: '.engineering-workflow/gate/requirements-gate.md', content: 'x' }));
+  const coding = codingState();
+  assertAllowed(coding, nested('write', { file_path: 'src/index.js', content: 'x' }));
+  assertAllowed(coding, nested('subagent', { description: 'x', prompt: 'y' }));
+  const acceptance = acceptanceState();
+  assertAllowed(acceptance, nested('write', { file_path: 'src/index.js', content: 'x' }));
+  assertAllowed(acceptance, nested('subagent', { description: 'x', prompt: 'y' }));
 });
 
 test('ask_user 只校验与 pendingCard 同 id 的参数，不合规则拒绝（FR3/FR4/FR5）', () => {
-  // alignment 卡（pending，尚未 show 也校验参数）
   const state = alignmentState();
   const validAlignment = {
     id: ALIGNMENT_CARD,
@@ -231,9 +267,7 @@ test('ask_user 只校验与 pendingCard 同 id 的参数，不合规则拒绝（
     questions: [{ id: 'q1', prompt: '范围？', type: 'single', options: [{ value: 'a', label: '选项A' }, { value: 'b', label: '选项B' }], recommended: 'a' }],
   };
   assertAllowed(state, execOf('ask_user', validAlignment));
-  // 选项无 value 时按 o1/o2 计值
   assertAllowed(state, execOf('ask_user', { ...validAlignment, questions: [{ id: 'q1', prompt: 'p', options: [{ label: 'A' }, { label: 'B' }], recommended: 'o2' }] }));
-  // 其他 id 不校验
   assertAllowed(state, execOf('ask_user', { id: 'unrelated', title: '', questions: [] }));
 
   assertDenied(state, execOf('ask_user', { ...validAlignment, title: '  ' }), '当前阶段 alignment', 'title', ALIGNMENT_CARD, '应完成的下一步');
@@ -242,7 +276,6 @@ test('ask_user 只校验与 pendingCard 同 id 的参数，不合规则拒绝（
   assertDenied(state, execOf('ask_user', { ...validAlignment, questions: [{ id: 'q1', prompt: 'p', options: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }] }] }), 'recommended');
   assertDenied(state, execOf('ask_user', { ...validAlignment, questions: [{ id: 'q1', prompt: 'p', options: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }], recommended: 'z' }] }), 'recommended');
 
-  // 需求确认卡
   const draft = requirementsShownState();
   const validConfirm = {
     id: REQUIREMENTS_CARD,
@@ -255,29 +288,19 @@ test('ask_user 只校验与 pendingCard 同 id 的参数，不合规则拒绝（
   assertDenied(draft, execOf('ask_user', { ...validConfirm, questions: [{ ...validConfirm.questions[0], recommended: 'revise' }] }), 'recommended 必须是 pass');
   assertDenied(draft, execOf('ask_user', { ...validConfirm, questions: [{ ...validConfirm.questions[0], type: 'multi' }] }), '单选');
 
-  // 设计确认卡
-  const confirmed = designShownState();
+  const designed = designShownState();
   const validDesign = { ...validConfirm, id: DESIGN_CARD };
-  assertAllowed(confirmed, execOf('ask_user', validDesign));
-  assertDenied(confirmed, execOf('ask_user', { ...validDesign, questions: [{ ...validDesign.questions[0], recommended: 'revise' }] }), '当前阶段 requirements_confirmed', 'recommended 必须是 pass');
+  assertAllowed(designed, execOf('ask_user', validDesign));
+  assertDenied(designed, execOf('ask_user', { ...validDesign, questions: [{ ...validDesign.questions[0], recommended: 'revise' }] }), '当前阶段 design_draft', 'recommended 必须是 pass');
 
-  // 没有 pendingCard（draft 完成对齐后）时 ask_user 不校验
+  // 没有 pendingCard 时 ask_user 不校验；取消流程不再有取消卡
   assertAllowed(requirementsDraftState(), execOf('ask_user', { id: REQUIREMENTS_CARD, title: '', questions: [] }));
-
-  // 取消卡：在任何激活阶段都校验推荐项为 revise（含 design_confirmed 阶段申请的取消卡）
-  const cancelPending = applyAction(requirementsDraftState(), { action: 'request_cancel' }, 'call-cancel');
-  assert.equal(cancelPending.pendingCard.id, CANCEL_CARD);
-  const validCancel = {
-    id: CANCEL_CARD,
-    title: '确认取消当前工程化工作流',
-    questions: [{ id: 'decision', prompt: '是否确认取消？', type: 'single', options: [{ value: 'pass', label: '确认取消工作流' }, { value: 'revise', label: '继续当前工作流' }], recommended: 'revise' }],
-  };
-  assertAllowed(cancelPending, execOf('ask_user', validCancel));
-  assertDenied(cancelPending, execOf('ask_user', { ...validCancel, questions: [{ ...validCancel.questions[0], recommended: 'pass' }] }), 'recommended 必须是 revise');
-  const designPendingCancel = applyAction(designConfirmedState(), { action: 'request_cancel' }, 'call-cancel-2');
-  assert.equal(designPendingCancel.phase, 'design_confirmed');
-  assertDenied(designPendingCancel, execOf('ask_user', { ...validCancel, id: designPendingCancel.pendingCard.id, questions: [{ ...validCancel.questions[0], recommended: 'pass' }] }), 'recommended 必须是 revise');
-  assertAllowed(designPendingCancel, execOf('write', { file_path: 'src/index.js', content: 'x' }));
+  const draftState = requirementsDraftState();
+  assert.ok(Object.is(applyAction(draftState, { action: 'request_cancel' }, 'call-cancel'), draftState));
+  assert.ok(Object.is(applyAction(draftState, { action: 'cancel' }, 'call-cancel-2'), draftState));
+  const cancelCard = { id: 'ewf-1-cancel-2', kind: 'cancel' };
+  const cancelArgs = { id: 'ewf-1-cancel-2', title: '确认取消', questions: [{ id: 'decision', prompt: '取消？', type: 'single', options: [{ value: 'pass', label: '确认取消工作流' }, { value: 'revise', label: '继续当前工作流' }], recommended: 'revise' }] };
+  assert.ok(validatePendingAskUser({ arguments: cancelArgs }, cancelCard).some(issue => issue.includes('未知的卡片类型')));
 });
 
 test('拒绝结果结构固定，reason 含阶段、动作与下一步（FR8）', () => {
@@ -291,11 +314,13 @@ test('拒绝结果结构固定，reason 含阶段、动作与下一步（FR8）'
   assert.ok(denial.reason.includes('workflow_gate request_requirements_confirm'));
 });
 
-test('topic 为空或无效时 requirements_draft 阶段一律拒绝写入', () => {
+test('topic 为空或无效时受控写入阶段一律拒绝写入', () => {
   const state = { ...requirementsDraftState(), topic: '' };
   assertDenied(state, execOf('write', { file_path: '.engineering-workflow/gate/requirements-gate.md', content: 'x' }), 'topic 为空或无效');
   const bad = { ...requirementsDraftState(), topic: '../escape' };
   assertDenied(bad, execOf('write', { file_path: '.engineering-workflow/escape/requirements.md', content: 'x' }), 'topic 为空或无效');
+  const designed = { ...designDraftState(), topic: '' };
+  assertDenied(designed, execOf('write', { file_path: '.engineering-workflow/gate/design-gate-01.md', content: 'x' }), 'topic 为空或无效');
 });
 
 test('守卫对投影读取失败与缺失会话保持放行（fail-open）', () => {
@@ -306,6 +331,8 @@ test('守卫对投影读取失败与缺失会话保持放行（fail-open）', ()
   const readBySession = session => session === undefined ? undefined : requirementsDraftState();
   assert.equal(evaluateGuard(noAgent, readBySession), undefined);
   assert.equal(evaluateGuard(undefined, () => requirementsDraftState()), undefined);
+  const unknownPhase = { ...requirementsDraftState(), phase: 'unknown' };
+  assert.equal(evaluateGuard(write, () => unknownPhase), undefined);
 });
 
 test('extractPatchPaths 解析所有写入路径行', () => {
@@ -350,11 +377,14 @@ test('ask_user_question 在 pendingCard 存在时校验原生参数，不合规�
   assertDenied(draft, execOf('ask_user_question', { questions: [{ ...validConfirm.questions[0], options: [{ label: '确认通过' }, { label: '需要修改' }] }] }), 'pass');
   assertDenied(draft, execOf('ask_user_question', { questions: [{ ...validConfirm.questions[0], multi_select: true }] }), '不能多选');
 
+  // 设计确认卡在 design_draft 阶段校验
+  const designed = designShownState();
+  assertAllowed(designed, execOf('ask_user_question', validConfirm));
+  assertDenied(designed, execOf('ask_user_question', { questions: [{ ...validConfirm.questions[0], options: [{ label: '需要修改 (revise)' }, { label: '确认通过 (pass)' }] }] }), '当前阶段 design_draft', 'pass 标记的推荐项放在前面');
+
+  // 没有 pendingCard 时原生提问不校验（如 requirements_draft 无确认卡、coding 阶段）
   assertAllowed(requirementsDraftState(), execOf('ask_user_question', { questions: [] }));
-  const designPendingCancel = applyAction(designConfirmedState(), { action: 'request_cancel' }, 'call-cancel');
-  const cancelArgs = { questions: [{ id: 'decision', question: '取消？', options: [{ label: '继续当前工作流 (revise)' }, { label: '确认取消工作流 (pass)' }] }] };
-  assertAllowed(designPendingCancel, execOf('ask_user_question', cancelArgs));
-  assertDenied(designPendingCancel, execOf('ask_user_question', { questions: [{ ...cancelArgs.questions[0], options: [{ label: '确认' }] }] }), '当前阶段 design_confirmed', 'pass');
+  assertAllowed(codingState(), execOf('ask_user_question', { questions: [] }));
 });
 
 test('拒绝文案追加不关闭开关与不绕过的指引，并按 askTool 生成下一步', () => {
@@ -368,9 +398,14 @@ test('拒绝文案追加不关闭开关与不绕过的指引，并按 askTool �
   assert.ok(native.reason.endsWith('请按应完成的下一步处理，不要尝试关闭工作流开关或绕过门禁。'));
   const fallback = evaluateGuard(write, () => state, { askToolFor: () => { throw new Error('tools unavailable'); } });
   assert.ok(fallback.reason.includes('ask_user'));
-  assertAllowed(completedState(), write);
   const denied = evaluateGuard(execOf('ask_user_question', { questions: [] }), () => alignmentState());
   assert.ok(denied.reason.endsWith('请按应完成的下一步处理，不要尝试关闭工作流开关或绕过门禁。'));
+  // 设计阶段拒绝文案指向设计确认卡与原生模板
+  const designNative = evaluateGuard(execOf('write', { file_path: 'src/index.js', content: 'x' }), () => designDraftState(), { askToolFor: () => ASK_TOOL_NATIVE });
+  assert.ok(designNative.reason.includes('ask_user_question'));
+  assert.ok(designNative.reason.includes('request_design_confirm'));
+  // coding 阶段放行，不再出现门禁拒绝
+  assert.equal(evaluateGuard(write, () => codingState()), undefined);
 });
 
 test('validatePendingNativeAskUser 直接调用校验原生卡片参数', () => {
@@ -380,10 +415,4 @@ test('validatePendingNativeAskUser 直接调用校验原生卡片参数', () => 
   assert.ok(validatePendingNativeAskUser({ arguments: { questions: [] } }, card).length > 0);
   assert.ok(validatePendingNativeAskUser(undefined, card).length > 0);
   assert.deepEqual(validatePendingNativeAskUser({ arguments: valid }, null), ['当前没有待确认的提问卡']);
-});
-
-test('design_confirmed 待确认取消卡的拒绝文案提示待确认问题而不是继续实施', () => {
-  const pending = applyAction(designConfirmedState(), { action: 'request_cancel' }, 'call-cancel-pending');
-  const denial = assertDenied(pending, execOf('ask_user_question', { questions: [] }), '当前阶段 design_confirmed', '（cancel）', pending.pendingCard.id, '不要尝试关闭工作流开关');
-  assert.ok(!denial.reason.includes('完成后调用 workflow_gate finish'));
 });

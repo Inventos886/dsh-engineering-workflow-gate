@@ -3,7 +3,7 @@
 
 import {
   ACTIONS, ASK_TOOL_DEEP_PTC, ASK_TOOL_NATIVE, GATE_COMMAND_NAME, GATE_TOOL_NAME, PROJECTION_KEY, STATE_VERSION, WORKFLOW_SKILL_NAME,
-  blankState, describePhase, foldState, gateView, parseGateView, parseState,
+  blankState, describePhase, foldState, gateView, parseGateCommand, parseGateView, parseState, stageConfigSummary,
 } from './lib/state.js';
 import { GATE_GUIDANCE, evaluateGuard } from './lib/guard.js';
 import { ensureWorkflowSkill } from './lib/skill-install.js';
@@ -14,19 +14,37 @@ import { resolveCwd } from './lib/paths.js';
 export const name = 'engineering-workflow-gate';
 export const inject = ['tools', 'sessionProjections', 'commands', 'skills'];
 
-/** 解析 /workflow-gate 的原始输入，只接受 on / off。 */
-export function parseGateCommand(rawInput) {
-  const value = typeof rawInput === 'string' ? rawInput.trim().toLowerCase() : '';
-  if (value === 'on') return 'on';
-  if (value === 'off') return 'off';
-  return null;
-}
+export { parseGateCommand };
 
-/** /workflow-gate 命令结果：开关状态本身由 command/run 事件折叠进投影，切换成功时不向 UI 输出提示文案。 */
-export function gateCommandResult(rawInput) {
-  const value = parseGateCommand(rawInput);
-  if (value === 'on' || value === 'off') return { kind: 'success' };
-  return { kind: 'error', text: '用法：/workflow-gate on 或 /workflow-gate off' };
+const COMMAND_USAGE = '用法：/workflow-gate on | off | cancel | trim <design|coding|review>=<on|off>';
+
+/**
+ * /workflow-gate 命令结果：开关状态、裁剪配置与取消状态都由 command/run 事件折叠进投影，
+ * 成功时不向 UI 输出提示文案；cancel/trim 还需要结合当前会话状态校验可执行时机。
+ */
+export function gateCommandResult(rawInput, readState, agent, commandEffect) {
+  const command = parseGateCommand(rawInput);
+  if (command === null) return { kind: 'error', text: COMMAND_USAGE };
+  if (typeof readState !== 'function' || agent === undefined || agent === null) return { kind: 'success' };
+  let state;
+  try {
+    state = readState(agent.session);
+  } catch {
+    return { kind: 'error', text: '无法读取当前会话的工程化工作流状态，请稍后重试。' };
+  }
+  if (!isObject(state)) return { kind: 'error', text: '无法读取当前会话的工程化工作流状态，请稍后重试。' };
+  if (command.type === 'cancel') {
+    // DSH 先追加 command/run 并同步折叠投影，再调用命令处理器，因此合法 cancel 折叠后 state.active 已为 false。
+    // 真实运行时以本次命令是否真正改变投影状态（按 commandId 记录的 commandEffect）判断；直接调用回退到状态检查。
+    const cancelled = isObject(commandEffect)
+      ? commandEffect.type === 'cancel' && commandEffect.applied === true
+      : state.active === true;
+    if (!cancelled) return { kind: 'error', text: '当前没有进行中的工程化工作流，无法取消。' };
+  }
+  if (command.type === 'trim' && state.active === true) {
+    return { kind: 'error', text: '运行中不可修改裁剪项，请先关闭工作流开关。' };
+  }
+  return { kind: 'success' };
 }
 
 function isObject(value) {
@@ -98,19 +116,6 @@ export function askUserTemplate(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
     if (kind === 'design_confirm') {
       return { questions: [nativeDecisionQuestion('确认设计/实现说明', '是否确认通过设计/实现说明？', '确认通过 (pass)', '需要修改 (revise)')] };
     }
-    if (kind === 'cancel') {
-      return {
-        questions: [{
-          id: 'decision',
-          header: '取消工作流',
-          question: '是否确认取消当前工程化工作流？',
-          options: [
-            { label: '继续当前工作流 (revise)', description: '第一个选项为 revise，保持当前阶段（推荐）' },
-            { label: '确认取消工作流 (pass)', description: '第二个选项为 pass，取消工作流' },
-          ],
-        }],
-      };
-    }
     return null;
   }
   if (kind === 'alignment') {
@@ -137,7 +142,7 @@ export function askUserTemplate(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
     return {
       id: cardId,
       title: '确认需求规格说明',
-      subtitle: '确认通过后进入需求规格已确认阶段，可编写设计/实现说明；选择需要修改则退回需求规格草稿。',
+      subtitle: '确认通过后按启用阶段进入下一阶段（设计/编码/审核/验收，自动跳过裁剪阶段）；选择需要修改则退回需求规格草稿。',
       questions: [decisionQuestion('是否确认通过需求规格说明？', '确认通过', '需要修改', 'pass')],
     };
   }
@@ -145,16 +150,8 @@ export function askUserTemplate(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
     return {
       id: cardId,
       title: '确认设计/实现说明',
-      subtitle: '确认通过后进入设计已确认阶段，可落地实施；选择需要修改则退回设计/实现说明阶段。',
+      subtitle: '确认通过后按启用阶段进入编码/审核/验收阶段（自动跳过裁剪阶段）；选择需要修改则退回设计/实现说明草稿。',
       questions: [decisionQuestion('是否确认通过设计/实现说明？', '确认通过', '需要修改', 'pass')],
-    };
-  }
-  if (kind === 'cancel') {
-    return {
-      id: cardId,
-      title: '确认取消当前工程化工作流',
-      subtitle: '确认取消后门禁解除；选择继续当前工作流则保持当前阶段。',
-      questions: [decisionQuestion('是否确认取消当前工程化工作流？', '确认取消工作流', '继续当前工作流', 'revise')],
     };
   }
   return null;
@@ -173,19 +170,13 @@ export function instructionsFor(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
     if (kind === 'requirements_confirm') {
       return [
         '当前环境没有 Deep PTC 问题卡，已降级使用 DSH 原生 ask_user_question；把 askUser.questions 作为参数传入',
-        'decision 为单选且不能多选，选项顺序必须把带 pass 标记的推荐项放在前面：选择 pass 进入 requirements_confirmed；选择 revise 退回 requirements_draft，需要重新申请新的确认卡并再次确认通过',
+        'decision 为单选且不能多选，选项顺序必须把带 pass 标记的推荐项放在前面：选择 pass 按启用阶段进入下一阶段（自动跳过裁剪阶段）；选择 revise 退回 requirements_draft，需要重新申请新的确认卡并再次确认通过',
       ];
     }
     if (kind === 'design_confirm') {
       return [
         '当前环境没有 Deep PTC 问题卡，已降级使用 DSH 原生 ask_user_question；把 askUser.questions 作为参数传入',
-        'decision 为单选且不能多选，选项顺序必须把带 pass 标记的推荐项放在前面：选择 pass 进入 design_confirmed，才允许落地实施；选择 revise 退回 requirements_confirmed，需要重新申请新的确认卡并再次确认通过',
-      ];
-    }
-    if (kind === 'cancel') {
-      return [
-        '当前环境没有 Deep PTC 问题卡，已降级使用 DSH 原生 ask_user_question；把 askUser.questions 作为参数传入',
-        'decision 为单选且不能多选，选项顺序必须把带 revise 标记的推荐项放在前面：选择 pass 取消工作流（phase = cancelled，门禁关闭）；选择 revise 保持当前阶段',
+        'decision 为单选且不能多选，选项顺序必须把带 pass 标记的推荐项放在前面：选择 pass 按启用阶段进入编码/审核/验收阶段（自动跳过裁剪阶段）；选择 revise 退回 design_draft，需要重新申请新的确认卡并再次确认通过',
       ];
     }
     return [];
@@ -200,19 +191,13 @@ export function instructionsFor(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
   if (kind === 'requirements_confirm') {
     return [
       `调用 ask_user，id 必须为 ${cardId}；参数使用 askUser 模板（decision 单选：pass = 确认通过，revise = 需要修改，推荐 pass）`,
-      '等待用户回答：pass 进入 requirements_confirmed；revise 退回 requirements_draft，需要重新申请新的确认卡并再次确认通过',
+      '等待用户回答：pass 按启用阶段进入下一阶段（自动跳过裁剪阶段）；revise 退回 requirements_draft，需要重新申请新的确认卡并再次确认通过',
     ];
   }
   if (kind === 'design_confirm') {
     return [
       `调用 ask_user，id 必须为 ${cardId}；参数使用 askUser 模板（decision 单选：pass = 确认通过，revise = 需要修改，推荐 pass）`,
-      '等待用户回答：pass 进入 design_confirmed，才允许落地实施；revise 退回 requirements_confirmed，需要重新申请新的确认卡并再次确认通过',
-    ];
-  }
-  if (kind === 'cancel') {
-    return [
-      `调用 ask_user，id 必须为 ${cardId}；参数使用 askUser 模板（decision 单选：pass = 确认取消工作流，revise = 继续当前工作流，推荐 revise）`,
-      '等待用户回答：pass 取消工作流（phase = cancelled，门禁关闭）；revise 保持当前阶段',
+      '等待用户回答：pass 按启用阶段进入编码/审核/验收阶段（自动跳过裁剪阶段）；revise 退回 design_draft，需要重新申请新的确认卡并再次确认通过',
     ];
   }
   return [];
@@ -220,8 +205,11 @@ export function instructionsFor(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
 
 function statusMessage(state, askTool) {
   const info = describePhase(state, { askTool });
+  if (state.phase === 'cancelled') {
+    return '工作流已取消（phase=cancelled）：门禁已解除；如需开始新工作流，由用户重新打开开关（或执行 /workflow-gate on）。';
+  }
   if (state.active !== true) {
-    return `门禁未激活（phase=${state.phase}）：打开会话界面上的“工程化工作流”开关（或执行 /workflow-gate on）后激活。`;
+    return `门禁未激活（phase=${state.phase}）：打开会话界面上的“工程化”开关（或执行 /workflow-gate on）后激活。`;
   }
   const pending = state.pendingCard;
   if (pending !== null) {
@@ -246,6 +234,8 @@ function resultFor(state, action, askTool) {
     phase: state.phase,
     phaseLabel: info.label,
     topic: state.topic,
+    trim: state.trim,
+    stageConfig: stageConfigSummary(state.trim),
     pendingCard: card,
     allowed: info.allowed,
     next: info.next,
@@ -258,10 +248,18 @@ function resultFor(state, action, askTool) {
       ...base,
       askUser: null,
       instructions: [
-        '工作流已完成（phase=completed）：全部工具放行，模型不能关闭门禁开关；只有用户能通过界面开关、/workflow-gate off 或取消卡关闭。',
-        '如需关闭开关或开始新工作流，由用户在会话界面手动操作“工程化工作流”开关（关闭后重新打开会开始新的工作流）。',
+        `工作流已完成并自动进入新一轮需求对齐（phase=${state.phase}，workflowSeq=${state.workflowSeq}）；开关保持开启，上一轮文档与产物保留，可直接调用 begin 开始下一轮；只有用户可关闭开关或取消工作流。`,
+        '模型不能关闭工作流开关、不能自行取消工作流、不能修改阶段裁剪配置；如需关闭开关或取消，由用户在会话界面操作“工程化”设置浮层。',
       ],
-      message: '工作流已完成（phase=completed），全部工具放行；开关保持开启，由用户手动关闭。',
+      message: `工作流已完成并自动进入新一轮需求对齐（phase=${state.phase}，workflowSeq=${state.workflowSeq}）；开关保持开启，上一轮文档与产物保留，可直接调用 begin 开始下一轮；只有用户可关闭开关或取消工作流。`,
+    };
+  }
+  if (action === 'advance' || action === 'rework') {
+    return {
+      ...base,
+      askUser: null,
+      instructions: [],
+      message: `${action === 'advance' ? '已推进' : '已退回'}，当前阶段 ${phaseTitle(state)}。下一步：${info.next}。`,
     };
   }
   if (card === null) {
@@ -282,7 +280,7 @@ function resultFor(state, action, askTool) {
 function rejectionMessage(state, action, askTool) {
   const info = describePhase(state, { askTool });
   const requested = action === '' ? '（缺少 action）' : action;
-  return `workflow_gate 拒绝动作 ${requested}：当前阶段 ${phaseTitle(state)}，该动作在当前阶段不合法或缺少必要参数（例如 begin 需要合法 topic 且须在 alignment 阶段）。当前阶段允许：${info.allowed}。应完成的下一步：${info.next}。${GATE_GUIDANCE}`;
+  return `workflow_gate 拒绝动作 ${requested}：当前阶段 ${phaseTitle(state)}，该动作在当前阶段不合法或缺少必要参数（例如 begin 需要合法 topic 且须在 alignment 阶段，advance 仅 coding/reviewing 阶段合法，rework 仅 reviewing/acceptance 阶段合法，finish 仅 acceptance 阶段合法）。当前阶段允许：${info.allowed}。应完成的下一步：${info.next}。${GATE_GUIDANCE}`;
 }
 
 /** workflow_gate 工具定义（resident：常驻 PTC 初始 SDK，不在压缩时被隔离）。 */
@@ -290,7 +288,7 @@ export function workflowGateTool(readState, askToolFor = () => ASK_TOOL_DEEP_PTC
   return {
     name: GATE_TOOL_NAME,
     resident: true,
-    description: 'Engineering workflow confirmation gate. 维护本会话的 engineering-workflow 阶段（alignment → requirements_draft → requirements_confirmed → design_confirmed → completed/cancelled）。打开会话界面上的“工程化工作流”开关（或执行 /workflow-gate on）后门禁激活到 alignment 并强制加载 engineering-workflow 技能（已加载过则不重复加载）；关闭开关只放开门禁。模型不能自行关闭工作流开关：finish 只把阶段标记为 completed，开关保持开启，由用户手动关闭。进入每个阶段时会自动注入一条简洁的阶段上下文（当前阶段、允许范围与下一步）。需求对齐与两次确认（需求规格、设计/实现）必须由用户对返回的问题卡真实回答才推进；若环境没有 Deep PTC 问题卡 ask_user，会自动降级使用 DSH 原生 ask_user_question（返回的 askTool 指出当前使用的工具，askUser 为对应参数模板）。用法：1) begin：传 topic（1-48 位字母/数字/中文/._-，决定工作流文档目录 .engineering-workflow/<topic>/）申请需求对齐卡 ID，返回填写要求；2) 按 askTool 调用对应提问工具发送返回的 askUser 模板并等待用户回答；3) 完成需求规格后 request_requirements_confirm；4) 完成设计/实现说明后 request_design_confirm；5) 两次确认通过（design_confirmed）后可落地实施，完成后 finish；需要用户明确同意时 request_cancel；status 查询当前阶段与待确认卡。工具本身不推进阶段；被守卫拒绝时按拒绝原因补对应节点，不要绕过。',
+    description: 'Engineering workflow confirmation gate. 维护本会话的 engineering-workflow 五阶段工作流：需求阶段（alignment → requirements_draft → requirements_confirmed）、设计阶段（design_draft）、编码阶段（coding）、审核阶段（reviewing）、验收阶段（acceptance），以及取消（cancelled）。开关由用户在会话界面控制：打开后门禁激活到 alignment 并强制加载 engineering-workflow 技能（已加载过则不重复加载）；关闭开关只放开门禁。设计/编码/审核三个阶段可由用户裁剪（默认全部启用，裁剪阶段自动跳过、不要求产物与确认卡）；模型不能关闭开关、不能修改裁剪配置、不能自行取消工作流。进入每个阶段时会自动注入一条简洁的阶段上下文（当前阶段、允许范围、启用/裁剪阶段与下一步）。需求对齐与需求/设计确认卡必须由用户对返回的问题卡真实回答才推进：确认卡 pass 进入下一启用阶段（自动跳过裁剪阶段），revise 退回当前草稿阶段；若环境没有 Deep PTC 问题卡 ask_user，会自动降级使用 DSH 原生 ask_user_question（返回的 askTool 指出当前使用的工具，askUser 为对应参数模板）。用法：1) begin：传 topic（1-48 位字母/数字/中文/._-，决定工作流文档目录 .engineering-workflow/<topic>/）申请需求对齐卡 ID，返回填写要求；2) 按 askTool 调用对应提问工具发送返回的 askUser 模板并等待用户回答；3) 完成需求规格后 request_requirements_confirm，用户确认通过后写设计/实现说明（若启用）并 request_design_confirm；4) 编码阶段（若启用）完成后调用 advance 进入审核（若启用）或验收，审核完成后调用 advance 进入验收；审核不通过或验收不通过时调用 rework 退回实现阶段修订重试；5) 验收通过并产出验收报告后调用 finish；finish 成功后自动进入新一轮需求对齐（phase=alignment、workflowSeq+1、开关保持开启），可直接 begin 下一轮；status 查询当前阶段与待确认卡。工具本身不推进阶段；被守卫拒绝时按拒绝原因补对应节点，不要绕过。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -299,7 +297,7 @@ export function workflowGateTool(readState, askToolFor = () => ASK_TOOL_DEEP_PTC
         action: {
           type: 'string',
           enum: [...ACTIONS],
-          description: 'status | begin | request_alignment | request_requirements_confirm | request_design_confirm | request_cancel | finish',
+          description: 'status | begin | request_alignment | request_requirements_confirm | request_design_confirm | advance | rework | finish',
         },
         topic: {
           type: 'string',
@@ -338,12 +336,29 @@ export async function apply(ctx) {
   } catch (error) {
     ctx.logger?.warn?.('engineering-workflow-gate: unable to install bundled engineering-workflow skill (%s)', error?.message ?? error);
   }
+  // 合法 cancel 会在命令处理器运行前折叠投影，这里按 commandId 记录本次命令是否真正改变了状态，供处理器判断。
+  const commandEffects = new Map();
+  const foldProjection = (state, event) => {
+    const next = foldState(state, event);
+    if (isObject(event) && event.type === 'command/run' && isObject(event.data)
+      && event.data.name === GATE_COMMAND_NAME && typeof event.data.commandId === 'string') {
+      const command = parseGateCommand(event.data.args);
+      if (command !== null) {
+        commandEffects.set(event.data.commandId, { type: command.type, applied: !Object.is(next, state) });
+        if (commandEffects.size > 100) {
+          const oldest = commandEffects.keys().next().value;
+          commandEffects.delete(oldest);
+        }
+      }
+    }
+    return next;
+  };
   const projection = await ctx.sessionProjections.register({
     key: PROJECTION_KEY,
     stateVersion: STATE_VERSION,
     stateSchema: { parse: parseState },
     init: () => blankState(),
-    apply: foldState,
+    apply: foldProjection,
     wire: { viewSchema: { parse: parseGateView }, view: gateView, summary: false },
   });
   ctx.effect(() => () => projection.dispose(), 'engineering-workflow-gate: projection');
@@ -353,9 +368,16 @@ export async function apply(ctx) {
   ctx.effect(() => ctx.tools.guard(exec => evaluateGuard(exec, readState, { askToolFor })), 'engineering-workflow-gate: guard');
   ctx.effect(() => ctx.commands.register({
     name: GATE_COMMAND_NAME,
-    description: '打开或关闭工程化工作流门禁（界面开关的宿主操作）',
-    input: { hint: 'on | off' },
-    handler: ({ rawInput }) => gateCommandResult(rawInput),
+    description: '打开、关闭、取消工程化工作流或修改阶段裁剪配置（界面设置的宿主操作）',
+    input: { hint: 'on | off | cancel | trim <design|coding|review>=<on|off>' },
+    handler: ({ rawInput, agent, commandId }) => {
+      let commandEffect;
+      if (typeof commandId === 'string' && commandEffects.has(commandId)) {
+        commandEffect = commandEffects.get(commandId);
+        commandEffects.delete(commandId);
+      }
+      return gateCommandResult(rawInput, readState, agent, commandEffect);
+    },
   }), 'engineering-workflow-gate: command');
   const injectSkill = createSkillInjector({
     readState,

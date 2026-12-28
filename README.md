@@ -1,13 +1,19 @@
 # dsh-engineering-workflow-gate
 
-DeepSeek Harness（DSH）本地插件：为 `engineering-workflow` 技能加上工具级强制确认门禁；门禁由会话输入卡片上方左侧的「工程化」开关触发。
+DeepSeek Harness（DSH）本地插件：为 `engineering-workflow` 技能提供工程化工作流门禁与确定性 Web 展示界面。门禁由会话输入区上方的「工程化」按钮及其设置浮层控制；会话内「工程化」页面 Tab（与「上下文」「编队」Tab 并列）展示工作流状态、阶段产物与产物内容。
 
-打开会话界面上的开关后，门禁激活、强制加载 `engineering-workflow` 技能（已加载过则不重复加载）并跟踪会话阶段；关闭开关只放开门禁，不剪裁已经加载的技能内容。需求对齐、需求规格确认、设计/实现方案确认三个节点必须通过提问卡得到用户真实回答才会推进；确认通过前，写入源码或越界文件、派发子代理与团队任务会被工具守卫拒绝。模型不能自行关闭工作流开关：`finish` 只把阶段标记为 `completed`，开关保持开启，由用户手动关闭。进入每个阶段时会自动注入一条简短的阶段上下文，说明当前阶段、允许范围与下一步。环境没有 Deep PTC 问题卡 `ask_user` 时自动降级到 DSH 原生 `ask_user_question`。维护说明（目录结构、内部契约、测试命令与已知坑）见 [AGENTS.md](AGENTS.md)。
+当前版本 `0.3.0` 提供五阶段工作流（需求阶段→设计阶段→编码阶段→审核阶段→验收阶段），支持按需裁剪设计、编码、审核阶段；`finish` 完成后保持开关开启并自动回到新一轮需求对齐；需求对齐、需求规格确认、设计/实现方案确认三个节点必须通过提问卡得到用户真实回答才会推进；取消工作流只能由用户通过界面设置浮层操作。确认通过前，写入源码或越界文件、派发子代理与团队任务会被工具守卫拒绝。进入每个阶段时会自动注入一条简短的阶段上下文，说明当前阶段、允许范围、启用/裁剪阶段与下一步。环境没有 Deep PTC 问题卡 `ask_user` 时自动降级到 DSH 原生 `ask_user_question`。维护说明（目录结构、内部契约、测试命令与已知坑）见 [AGENTS.md](AGENTS.md)。
+
+## 说明文档
+
+- [门禁管理范围](docs/门禁管理范围.md)：受控阶段、允许写入范围、拦截的工具与不受门禁约束的边界；
+- [工作流过程](docs/工作流过程.md)：五阶段流程、阶段裁剪、动作推进、退回与完成。
 
 ## 版本与兼容性
 
-- 插件版本：`0.2.3`
+- 插件版本：`0.3.0`
 - 适用的 DeepSeek Harness 版本：`>=0.4.0-rc.1 <0.5.0`（覆盖 0.4.0-rc.1、0.4.0 及 0.4.x，不含 0.5.0）
+- 状态版本：投影 `stateVersion` 为 `4`，升级后 0.2.x 旧投影状态会被丢弃，旧会话需要重新打开设置浮层中的工作流开关（或执行 `/workflow-gate on`）；已有按约定命名的文档无需迁移，会在「工程化」页面直接识别展示。
 
 ## 安装
 
@@ -17,7 +23,7 @@ DeepSeek Harness（DSH）本地插件：为 `engineering-workflow` 技能加上�
 plugin_manager({ action: 'install_bundle', target: '/home/dsh/engineering-workflow-gate' })
 ```
 
-安装结果 `application` 应为 `applied` 且插件启用。开关状态记录在会话日志中，安装后对会话生效；旧会话需要重新打开界面开关（或执行 `/workflow-gate on`）。
+安装结果 `application` 应为 `applied` 且插件启用。开关/裁剪状态记录在会话日志中，安装后对会话生效；旧会话需要重新打开界面开关（或执行 `/workflow-gate on`）。
 
 ### 自动安装 `engineering-workflow` 技能
 
@@ -28,35 +34,60 @@ plugin_manager({ action: 'install_bundle', target: '/home/dsh/engineering-workfl
 - 全部不存在时，把内附的 `skill/SKILL.md` 写入 `$DSH_HOME/skills/engineering-workflow/SKILL.md`，无需手工复制。
 - 安装失败只记录警告，不阻断插件启用；可在 DSH 日志中查看原因。
 
-## 使用（界面与模型侧）
+## 使用
 
-1. 在输入区域上方左侧的「工程化」开关行打开开关（新会话位于工作区选择行上方、输入区域左上角，已有会话位于输入框正上方左侧；也可执行 `/workflow-gate on`）→ 门禁激活到 `alignment`，下一步强制加载 `engineering-workflow` 技能；本会话已加载过技能时不再重复加载。
-2. 调用 `workflow_gate` `{ action: 'begin', topic: '<主题>' }`：`topic` 为 1–48 位字母/数字/中文/`._-`，对应工作流文档目录 `.engineering-workflow/<topic>/`。返回对齐卡 ID、当前提问工具 `askTool` 与 `askUser` 模板。
-3. 按 `askTool` 调用提问工具发送返回的 `askUser` 模板并等待用户回答：通常为 Deep PTC 的 `ask_user`（`id` 必须是返回的卡片 ID；对齐卡每题至少 2 个可选项并给出 `recommended`）；环境没有问题卡时自动降级为 DSH 原生 `ask_user_question`（传入 `askUser.questions`）。回答到齐后阶段自动进入 `requirements_draft`。
-4. 写需求规格说明（仅允许 `.engineering-workflow/<topic>/` 内非 `design-` 开头文件）→ 调用 `workflow_gate` `{ action: 'request_requirements_confirm' }`，按 `askTool` 发送确认卡模板（`decision` 单选：`pass` 确认通过 / `revise` 需要修改，推荐 `pass` 并排在前面；原生模板用选项 label 中的 `pass` / `revise` 标记，推荐项必须在前）。用户选 `pass` → `requirements_confirmed`；选 `revise` → 退回 `requirements_draft`，需重新申请新卡。
-5. 写设计/实现说明（允许工作流文档目录内文件）→ 调用 `workflow_gate` `{ action: 'request_design_confirm' }` 并发送确认卡。`pass` → `design_confirmed`（全部放行，可落地实施）；`revise` → 退回 `requirements_confirmed`。
-6. 完成后调用 `workflow_gate` `{ action: 'finish' }`：阶段标记为 `completed`、全部工具放行，但门禁开关保持开启，由用户手动关闭；用户明确同意取消时用 `{ action: 'request_cancel' }` 并发送取消卡（`pass` 取消工作流 / `revise` 继续当前工作流，推荐 `revise`）。`status` 可随时查询阶段与待确认卡。
+### 界面
 
-关闭界面开关（或执行 `/workflow-gate off`）会立即解除门禁并回到 `inactive`；已经注入到会话历史的技能内容保持原样，不会被删除或裁剪。重新打开开关会开启一个新的工作流（`workflowSeq + 1`），技能已加载过则只激活门禁、不重复注入。完成工作流后开关仍为开启状态，需要用户手动关闭；关闭后重新打开才会开始新工作流。界面开关切换成功时不显示命令结果文案，对话流中也会隐藏 `workflow-gate` 命令行，只在输入区开关上显示开启/关闭状态。
+- **输入区「工程化」设置按钮与浮层**（中文「工程化」、英文「Engineering」，位于会话输入区上方左侧）：点击按钮后在按钮上方弹出设置浮层，包含：
+  - **工作流使能开关**：开启/关闭当前会话的工程化工作流（对应命令 `/workflow-gate on` / `/workflow-gate off`）；
+  - **阶段裁剪开关**：设计、编码、审核三个独立开关，默认全部开启；仅在工作流未开启、已取消或关闭开关后可操作，运行中（含完成后自动进入的新一轮需求对齐）禁用并提示“运行中不可修改裁剪项，请先关闭工作流开关”；
+  - **取消工作流按钮**：仅工作流已开启且进行中时可用；点击取消后阶段变为 `cancelled` 并关闭开关，不会自动开始新对齐；
+  - 点击浮层外部或按 Esc 关闭；命令失败时在浮层内显示错误文案。
+- **会话内「工程化」页面**（通过会话内「工程化」Tab 打开，与「上下文」「编队」Tab 并列）：
+  - **左侧状态显示区**：状态栏（工作流状态“已开启/已取消/未开启”、当前阶段及子状态如“需求阶段·需求对齐”、当前 topic）与阶段流程图（仅显示启用阶段，裁剪阶段不显示；当前阶段蓝色边框、已完成绿色边框、未进行灰色边框；未开启时全部置灰；已取消时保留取消前进度颜色；回退后按目标阶段及其后续重置）；点击阶段可切换产物列表所选阶段；
+  - **中间阶段产物列表区**：汇总当前工作区 `.engineering-workflow/` 下所有 topic 的约定命名 Markdown 文档，按 topic 分组、当前会话 topic 置顶；仅展示当前所选阶段的产物，被裁剪阶段的文档不显示；每项显示文件名与文档状态/版本徽标；无产物或目录不存在时显示空态提示；页面打开、切换阶段、门禁投影状态变化及切换会话时刷新；
+  - **右侧产物内容区**：点击文件内联查看 Markdown/纯文本内容与头部元信息，提供“用 DSH 预览打开”按钮调用 DSH 侧边栏文档预览；窄屏时状态显示区保留在上方，产物列表与内容区切换显示（选中文件显示内容并提供“返回列表”）。
 
-阶段与写入范围：
+### 模型侧流程
 
-| 阶段 | 允许写入 | 子代理 / 团队任务 |
+工作流从开启开关到验收完成并自动进入下一轮的完整过程见 [工作流过程](docs/工作流过程.md)。简要：打开「工程化」开关激活到 `alignment` 并加载 `engineering-workflow` 技能，按需求对齐→需求规格确认→设计/实现方案确认→编码→审核→验收推进；`workflow_gate` 提供 `status`、`begin`、`request_alignment`、`request_requirements_confirm`、`request_design_confirm`、`advance`、`rework`、`finish` 动作，阶段推进依赖提问卡得到用户真实回答；取消工作流只能由用户在设置浮层点击取消（底层命令 `/workflow-gate cancel`）。
+
+### 命令
+
+- `/workflow-gate on` / `/workflow-gate off`：开启/关闭当前会话的工作流开关；
+- `/workflow-gate cancel`：取消进行中的工作流（仅工作流使能开启时有效；AI 不得调用）；
+- `/workflow-gate trim <design|coding|review>=<on|off>`（可空格分隔多个赋值，如 `trim design=off coding=off`）：配置可裁剪阶段（仅在工作流未开启、已取消或关闭开关后有效；运行中执行会报错提示先关闭工作流开关）；
+- 界面开关切换、裁剪配置与取消底层均经这些命令执行；命令行结果在聊天流中隐藏，仅在命令报错时显示错误文案。
+
+## 阶段与写入范围
+
+门禁的受控阶段、允许写入范围、子代理/团队任务拦截、提问卡校验、阶段上下文注入与不受门禁约束的边界见 [门禁管理范围](docs/门禁管理范围.md)。简要：确认通过前（`alignment`、`requirements_draft`、`requirements_confirmed`、`design_draft`）只允许写入 `.engineering-workflow/<topic>/` 内对应文档并拦截子代理/团队任务；进入编码、审核、验收或工作流关闭/取消后全部放行。
+
+阶段裁剪（设计、编码、审核可裁剪，需求与验收不可裁剪）、启用阶段顺序与阶段跳过规则见 [工作流过程](docs/工作流过程.md)。
+
+## 文档与产物约定
+
+所有工作流文档位于工作区 `.engineering-workflow/<topic>/` 下：
+
+| 阶段 | 约定文件名 | 说明 |
 | --- | --- | --- |
-| `alignment` | 不允许任何写入 | 拒绝 |
-| `requirements_draft` | `.engineering-workflow/<topic>/` 内非 `design-` 开头文件 | 拒绝 |
-| `requirements_confirmed` | `.engineering-workflow/<topic>/` 内任意文件 | 拒绝 |
-| `design_confirmed` / `completed` / `cancelled` / `inactive`（开关关闭） | 全部放行 | 放行 |
+| 需求阶段 | `requirements-<topic>.md` | 需求规格 |
+| 设计阶段 | `design-<topic>-NN.md` | 设计/实现说明，NN 从 01 开始（两位及以上数字），可多个模块文档 |
+| 编码阶段 | `coding-<topic>.md` | 修改文件清单、子任务完成情况与自测结果 |
+| 审核阶段 | `review-<topic>.md` | 审核报告（审查结论与问题） |
+| 验收阶段 | `verification-<topic>.md` | 验收报告（核验结果与未验证项） |
 
-进入每个阶段（含 `completed`、`cancelled` 与开关关闭后的 `inactive`）时，下一步模型请求前会自动注入一条简短的阶段上下文，写明当前阶段、允许范围和应完成的下一步；同一阶段/同一工作流只注入一次，compaction 成功后会重置该标记，下一步重新注入当前阶段上下文。被守卫拒绝时，返回的 `reason` 写明当前阶段、被禁止的动作、允许范围、应完成的下一步，并提示不要关闭开关或绕过门禁；按提示补对应节点即可。
+- 文档头部元信息记录“状态：草稿/定稿”与“版本：V1/V2”：主代理写入草稿与版本号；用户确认通过后将状态改为“定稿”；退回修改时版本号递增（V1→V2）并在原文件覆盖更新（旧版本由 Git 历史保留）。
+- 「工程化」页面按约定文件名确定性识别当前工作区 `.engineering-workflow/` 下的文档，读取文档头部（前 40 行）展示状态与版本徽标；不展示图片、源码等非约定文件；被裁剪阶段的文档不纳入阶段产物列表；旧命名文档按同一约定继续识别。
 
 ## 范围与限制
 
-- 按用户选择 `tools-only`：`bash` 与 `run_code` 内的直接文件访问不被拦截，可作为绕过路径。守卫只拦截 `write`、`edit`、`apply_patch`、`subagent`、`subagent_fork`、`team_task_create`、`team_task_update`，并校验阶段卡的 `ask_user` / `ask_user_question` 参数。
-- 有 Deep PTC 问题时使用问题卡记录（`plugin:dsh-deep-ptc-mode/cards`，版本 2、`show`/`phase answered` 结构）推进阶段；没有 Deep PTC 问题卡时自动降级为 DSH 原生 `ask_user_question`，支持阻塞返回的答案批，也支持 timed 模式返回的 `pending` 结果与之后以 `user-question-reply` 消息到达的延迟回答。Deep PTC 升级改变卡片格式时需要同步适配。
-- 门禁只对 DSH 生效；其他 harness 使用同一技能文档时仍为文档级约束。
-- 子代理会话按会话独立投影：确认前 `subagent` / `subagent_fork` 已被拦截；确认后派发全部放行（子会话未打开开关时不受门禁约束）。
-- 界面开关只提供在 Web 客户端（`client.js`，仅注册在 `conversation.input.dock`，新会话与已有会话均在输入卡片上方左侧渲染；界面名称中文「工程化」、英文「Engineering」）；无 Web 界面的环境可用 `/workflow-gate on|off` 命令切换。
+- 门禁的控制边界（仅对 DSH 生效、`tools-only` 拦截范围、提问卡与原生降级、子代理会话隔离）见 [门禁管理范围](docs/门禁管理范围.md)。
+- 界面能力仅在 Web 客户端（`client.js`）提供：输入区「工程化」设置浮层与会话内「工程化」页面；无 Web 界面的环境可由用户执行 `/workflow-gate on|off|cancel|trim ...` 命令操作。
+- 界面已知限制：
+  - 页面内联 Markdown 为轻量安全渲染（标题、段落、列表、引用、代码块、水平线、表格、行内代码/粗体），完整格式或其他文件通过“用 DSH 预览打开”查看；
+  - 产物内容按每页 5000 行逐页读取，达到页数/总行数上限（40 页或 20000 行）时提示截断并保留已读内容；
+  - 阶段产物列表只展示当前工作区 `.engineering-workflow/` 下约定命名的 Markdown 文档。
 
 ## 测试
 
