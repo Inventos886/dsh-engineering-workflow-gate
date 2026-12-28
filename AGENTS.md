@@ -97,7 +97,8 @@
 - 守卫只看工具名与参数，不解析 `run_code` 程序或 `bash` 命令（tools-only 范围）。
 - `Object.is` 引用相等是投影性能前提：不关心的事件必须原样返回 `state`，不要在 fold 中做无意义拷贝。
 - `apply` 里 `ctx.sessionProjections.register` 需要 `await`，返回句柄的 `stateOf(session)` 是同步读取；投影、工具、守卫、命令、pre-step 五个注册都挂在 `ctx.effect` 上，测试用假 ctx 验证 disposer。
-- 客户端 bundle 与宿主靠 `remote.commands.execute(sessionId, '/workflow-gate on', [])` 通信；`dsh.client` 需要在 `package.json` 声明，且 `client.js` 的插件 `inject` 为 `['slots', 'locale']`、内部 `ctx.inject(['remote', 'remote.commands'], ...)` 注册槽位。改 `client.js` 后需要 profile 重新组合或刷新页面才能在 Web 中看到。
+- 客户端 bundle 与宿主靠 `remote.commands.execute(sessionId, '/workflow-gate on', [])` 通信；`dsh.client` 需要在 `package.json` 声明，且 `client.js` 的插件 `inject` 为 `['slots', 'locale']`、内部 `ctx.inject(['remote', 'remote:commands'], ...)` 注册槽位（属性访问仍写 `remote.commands.execute`）。改 `client.js` 后需要 profile 重新组合或刷新页面才能在 Web 中看到。
+- DSH 0.4.0 起 Cordis 关联服务键名使用 `:`（升级指南 v0.4.0-alpha.1 `cordis-associate-colon`）：`client.js` 注入键为 `remote:commands`，不要退回旧 `.` 键名；`engines.dsh` 声明为 `>=0.4.0-rc.1 <0.5.0`（覆盖整个 0.4.0 版本线），旧 `.` 兼容层将在后续破坏性版本移除。
 - `conversation.input.dock` 在新会话（`variant=hero`）与已有会话（`variant=composer`）都渲染在输入区域上方整行（新会话在工作室布局下可排在工作区选择行上方），只需注册这一个槽位；不要再注册 `conversation.hero.options` 或 `conversation.composer.dock`（会重复出现且挤在右侧）。开关行 `.ewfg-row` 设 `width:100%` 与 `margin:0`，左内边距用宿主公开变量 `--dsh-composer-card-max-width` / `--dsh-composer-side-clearance` 计算 `clearance + max(0, (100% - 2*clearance - cardMax) / 2) + 4px` 来对齐输入卡片左边缘（历史会话中卡片在更宽容器内居中，固定宽度会左偏）；`margin` 必须为 `0` 而不是 `0 auto`（当前 Claude 风格主题会给该槽位直接子元素设置固定宽度，auto 外边距会把开关居中），不要用绝对定位。
 - Web profile 中本地技能提供者挂在预设（agent）作用域，`ctx.skills.get('engineering-workflow', ...)` 必须带 `scope: agent`（由 pre-step 的 `agent` 提供），否则宿主层只看到空目录而返回 `undefined`，导致强制加载静默跳过。
 - 投影 `stateVersion` 从 2 升 3 后旧缓存/旧状态会被丢弃；若再改 state 字段或折叠语义，同步递增 `stateVersion` 并更新 `parseState` 与测试。

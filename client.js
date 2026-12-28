@@ -118,7 +118,7 @@ window.__ModuleLoader__.load({
           key: 'workflow-gate',
           locale: NS,
         }, HiddenGateCommandRow));
-        ctx.inject(['remote', 'remote.commands'], child => {
+        ctx.inject(['remote', 'remote:commands'], child => {
           const runGateCommand = (sessionId, rawInput) => {
             const execute = child.remote?.commands?.execute;
             if (typeof execute !== 'function') return Promise.resolve({ ok: false, error: { message: 'remote commands are unavailable' } });

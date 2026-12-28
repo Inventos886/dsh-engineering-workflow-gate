@@ -62,7 +62,7 @@ function createFakeContext() {
     slots,
     inject(deps, callback) {
       assert.equal(Array.isArray(deps), true);
-      assert.equal(deps.join(','), 'remote,remote.commands');
+      assert.equal(deps.join(','), 'remote,remote:commands');
       return callback({ remote: { commands: { execute } }, slots });
     },
   };
