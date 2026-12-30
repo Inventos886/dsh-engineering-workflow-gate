@@ -708,15 +708,20 @@ test('确认卡模板与指引移除取消卡并说明自动跳过裁剪阶段',
     assert.equal(askUserTemplate('cancel', 'ewf-1-cancel-2', askTool), null);
     assert.deepEqual(instructionsFor('cancel', 'ewf-1-cancel-2', askTool), []);
     const reqTemplate = askUserTemplate('requirements_confirm', REQUIREMENTS_CARD, askTool);
+    const designTemplate = askUserTemplate('design_confirm', DESIGN_CARD, askTool);
     if (askTool === ASK_TOOL_NATIVE) {
       assert.ok(reqTemplate.questions[0].options[0].label.includes('pass'));
       assert.ok(instructionsFor('requirements_confirm', REQUIREMENTS_CARD, askTool).some(line => line.includes('自动跳过裁剪阶段')));
       assert.ok(instructionsFor('requirements_confirm', REQUIREMENTS_CARD, askTool).some(line => line.includes('requirements_draft')));
+      assert.ok(designTemplate.questions[0].question.includes('多份设计文档'));
+      assert.ok(instructionsFor('design_confirm', DESIGN_CARD, askTool).some(line => line.includes('多份设计文档')));
       assert.ok(instructionsFor('design_confirm', DESIGN_CARD, askTool).some(line => line.includes('design_draft')));
     } else {
       assert.ok(reqTemplate.subtitle.includes('按启用阶段'));
       assert.ok(reqTemplate.subtitle.includes('自动跳过裁剪阶段'));
       assert.ok(instructionsFor('requirements_confirm', REQUIREMENTS_CARD, askTool).some(line => line.includes('requirements_draft')));
+      assert.ok(designTemplate.subtitle.includes('多份设计文档'));
+      assert.ok(instructionsFor('design_confirm', DESIGN_CARD, askTool).some(line => line.includes('多份设计文档')));
       assert.ok(instructionsFor('design_confirm', DESIGN_CARD, askTool).some(line => line.includes('design_draft')));
     }
   }
