@@ -114,7 +114,7 @@ export function askUserTemplate(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
       return { questions: [nativeDecisionQuestion('确认需求规格说明', '是否确认通过需求规格说明？', '确认通过 (pass)', '需要修改 (revise)')] };
     }
     if (kind === 'design_confirm') {
-      return { questions: [nativeDecisionQuestion('确认设计/实现说明', '是否确认通过设计/实现说明？', '确认通过 (pass)', '需要修改 (revise)')] };
+      return { questions: [nativeDecisionQuestion('确认设计/实现说明', '是否确认通过设计/实现说明？请先核对设计产物：可能存在多份设计文档（design-<topic>-NN.md）', '确认通过 (pass)', '需要修改 (revise)')] };
     }
     return null;
   }
@@ -150,7 +150,7 @@ export function askUserTemplate(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
     return {
       id: cardId,
       title: '确认设计/实现说明',
-      subtitle: '确认通过后按启用阶段进入编码/审核/验收阶段（自动跳过裁剪阶段）；选择需要修改则退回设计/实现说明草稿。',
+      subtitle: '确认通过后按启用阶段进入编码/审核/验收阶段（自动跳过裁剪阶段）；选择需要修改则退回设计/实现说明草稿。确认前请核对设计产物：可能存在多份设计文档（design-<topic>-NN.md）。',
       questions: [decisionQuestion('是否确认通过设计/实现说明？', '确认通过', '需要修改', 'pass')],
     };
   }
@@ -176,6 +176,7 @@ export function instructionsFor(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
     if (kind === 'design_confirm') {
       return [
         '当前环境没有 Deep PTC 问题卡，已降级使用 DSH 原生 ask_user_question；把 askUser.questions 作为参数传入',
+        '请先核对设计产物：可能存在多份设计文档（design-<topic>-NN.md，前端、后端等可独立实现模块分别分册，小功能可一份）；确认卡问题中已提醒用户核对可能存在的多份设计文档',
         'decision 为单选且不能多选，选项顺序必须把带 pass 标记的推荐项放在前面：选择 pass 按启用阶段进入编码/审核/验收阶段（自动跳过裁剪阶段）；选择 revise 退回 design_draft，需要重新申请新的确认卡并再次确认通过',
       ];
     }
@@ -197,6 +198,7 @@ export function instructionsFor(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
   if (kind === 'design_confirm') {
     return [
       `调用 ask_user，id 必须为 ${cardId}；参数使用 askUser 模板（decision 单选：pass = 确认通过，revise = 需要修改，推荐 pass）`,
+      '申请前核对设计产物：可能存在多份设计文档（design-<topic>-NN.md，前端、后端等可独立实现模块分别分册，小功能可一份）；确认卡会提醒用户核对可能存在的多份设计文档',
       '等待用户回答：pass 按启用阶段进入编码/审核/验收阶段（自动跳过裁剪阶段）；revise 退回 design_draft，需要重新申请新的确认卡并再次确认通过',
     ];
   }

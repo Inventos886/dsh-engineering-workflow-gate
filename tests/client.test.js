@@ -1260,7 +1260,7 @@ test('轻量 Markdown 支持 GFM 表格、对齐与单元格内行内格式', ()
 test('package.json 版本、客户端注入清单与脚本保持有效', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_FILE, 'utf8'));
   assert.equal(pkg.name, 'dsh-engineering-workflow-gate');
-  assert.equal(pkg.version, '0.3.0');
+  assert.equal(pkg.version, '0.3.1');
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.main, 'index.js');
   assert.equal(pkg.exports['./client'], './client.js');
