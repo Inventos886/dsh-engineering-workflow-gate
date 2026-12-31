@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { apply, askUserTemplate, gateCommandResult, inject, instructionsFor, name, parseGateCommand } from '../index.js';
+import { Config, apply, askUserTemplate, gateCommandResult, inject, instructionsFor, name, parseGateCommand } from '../index.js';
 import { ASK_TOOL_DEEP_PTC, ASK_TOOL_NATIVE, blankState, foldState } from '../lib/state.js';
 
 const ROOT = '/workspace/project';
@@ -150,7 +150,7 @@ test('apply 注册投影、workflow_gate 工具、命令与守卫，并在释放
   assert.equal(harness.registered.definitions.length, 1);
   const definition = harness.definition();
   assert.equal(definition.key, 'engineeringWorkflowGate');
-  assert.equal(definition.stateVersion, 4);
+  assert.equal(definition.stateVersion, 5);
   assert.equal(typeof definition.stateSchema.parse, 'function');
   assert.deepEqual(definition.apply(blankState(), switchEvent('on')), foldState(blankState(), switchEvent('on')));
   assert.equal(typeof definition.wire.viewSchema.parse, 'function');
@@ -160,7 +160,9 @@ test('apply 注册投影、workflow_gate 工具、命令与守卫，并在释放
   assert.deepEqual(definition.stateSchema.parse(blankState()), blankState());
   assert.throws(() => definition.stateSchema.parse({ v: 1 }));
   assert.throws(() => definition.stateSchema.parse({ ...blankState(), v: 3 }));
+  assert.throws(() => definition.stateSchema.parse({ ...blankState(), v: 4 }));
   assert.throws(() => definition.stateSchema.parse(null));
+  assert.equal(Config['~standard'].vendor, 'schemastery');
 
   assert.equal(harness.registered.tools.length, 1);
   const tool = harness.tool();
@@ -727,4 +729,157 @@ test('确认卡模板与指引移除取消卡并说明自动跳过裁剪阶段',
   }
   assert.equal(askUserTemplate('unknown', 'x', ASK_TOOL_DEEP_PTC), null);
   assert.deepEqual(instructionsFor('unknown', 'x', ASK_TOOL_NATIVE), []);
+});
+
+test('模板与说明按超时配置加入 timeout 与推荐项要求，Deep PTC 模板不受影响', () => {
+  const recommend = { timeoutEnabled: true, timeoutSeconds: 40, timeoutBehavior: 'recommend' };
+  const pending = { timeoutEnabled: true, timeoutSeconds: 40, timeoutBehavior: 'pending' };
+  const disabled = { timeoutEnabled: false, timeoutSeconds: 40, timeoutBehavior: 'recommend' };
+ const nativeAlign = askUserTemplate('alignment', ALIGNMENT_CARD, ASK_TOOL_NATIVE, recommend);
+ assert.equal(nativeAlign.timeout, 40);
+ assert.ok(nativeAlign.questions[0].options[0].label.includes('(Recommended)'));
+  const disabledAlign = askUserTemplate('alignment', ALIGNMENT_CARD, ASK_TOOL_NATIVE, disabled);
+  assert.ok(!('timeout' in disabledAlign));
+  assert.ok(!disabledAlign.questions[0].options[0].label.includes('(Recommended)'));
+  const nativeConfirm = askUserTemplate('requirements_confirm', REQUIREMENTS_CARD, ASK_TOOL_NATIVE, recommend);
+  assert.equal(nativeConfirm.timeout, 40);
+  assert.ok(nativeConfirm.questions[0].options[0].label.includes('pass'));
+  assert.equal(askUserTemplate('design_confirm', DESIGN_CARD, ASK_TOOL_NATIVE, pending).timeout, 40);
+
+  const recommendLines = instructionsFor('alignment', ALIGNMENT_CARD, ASK_TOOL_NATIVE, recommend);
+  assert.ok(recommendLines.some(line => line.includes('timeout: 40')));
+  assert.ok(recommendLines.some(line => line.includes('(Recommended)') && line.includes('（推荐）')));
+  assert.ok(recommendLines.some(line => line.includes('按推荐答案自动执行') && line.includes('跳过') && line.includes('不推进阶段')));
+  const confirmLines = instructionsFor('requirements_confirm', REQUIREMENTS_CARD, ASK_TOOL_NATIVE, recommend);
+  assert.ok(confirmLines.some(line => line.includes('timeout: 40')));
+  assert.ok(confirmLines.some(line => line.includes('pass')));
+  const pendingLines = instructionsFor('alignment', ALIGNMENT_CARD, ASK_TOOL_NATIVE, pending);
+  assert.ok(pendingLines.some(line => line.includes('timeout: 40')));
+  assert.ok(pendingLines.some(line => line.includes('待确认卡保留可答') && line.includes('晚些回答仍有效')));
+  assert.ok(!pendingLines.some(line => line.includes('按推荐答案自动执行')));
+ const disabledLines = instructionsFor('alignment', ALIGNMENT_CARD, ASK_TOOL_NATIVE, disabled);
+ assert.ok(!disabledLines.some(line => line.includes('调用 ask_user_question 时必须传入 timeout')));
+  assert.ok(!disabledLines.some(line => line.includes('(Recommended)')));
+  for (const kind of ['alignment', 'requirements_confirm', 'design_confirm']) {
+    const template = askUserTemplate(kind, ALIGNMENT_CARD, ASK_TOOL_DEEP_PTC, recommend);
+    assert.equal(template.timeout, undefined);
+  }
+  assert.ok(!instructionsFor('alignment', ALIGNMENT_CARD, ASK_TOOL_DEEP_PTC, recommend).some(line => line.includes('timeout: 40')));
+});
+
+test('apply(ctx, config) 实时读取超时配置：提问工具优先、模板 timeout、守卫校验与热更新', async () => {
+  const harness = createHarness();
+  const WRITE = Symbol.for('cosmokit.volatile.write');
+  const resolved = Config['~standard'].validate({ timeoutEnabled: true, timeoutSeconds: 45, timeoutBehavior: 'recommend' }).value;
+  resolved.timeoutSeconds[WRITE](60);
+  await apply(harness.ctx, resolved);
+  harness.start();
+  harness.feed(ACTIVATE);
+
+  // 同时存在两种提问工具时超时开启仍优先原生 timed ask_user_question
+  const status = await callGate(harness, 'status', 'call-status');
+  assert.equal(status.askTool, ASK_TOOL_NATIVE);
+  const begin = await callGate(harness, 'begin', 'call-begin', { topic: 'timeout' });
+  assert.equal(begin.askTool, ASK_TOOL_NATIVE);
+  assert.equal(begin.askUser.timeout, 60);
+  assert.ok(begin.askUser.questions[0].options[0].label.includes('(Recommended)'));
+  assert.ok(begin.instructions.some(line => line.includes('timeout: 60')));
+  assert.ok(begin.instructions.some(line => line.includes('(Recommended)') && line.includes('（推荐）')));
+
+  // 守卫按实时配置校验 timeout
+  assert.equal(harness.guard()(execOf('ask_user_question', begin.askUser, 'ask-timeout')), undefined);
+  const missingTimeout = { ...begin.askUser };
+  delete missingTimeout.timeout;
+  const denied = harness.guard()(execOf('ask_user_question', missingTimeout, 'ask-missing'));
+  assert.ok(denied?.reason.includes('timeout: 60'));
+
+  // 热更新秒数与行为：重复 begin 返回同一卡片但使用最新模板与说明
+  resolved.timeoutSeconds[WRITE](90);
+  resolved.timeoutBehavior[WRITE]('pending');
+  const beginAgain = await callGate(harness, 'begin', 'call-begin-2', { topic: 'timeout' });
+  assert.equal(beginAgain.askUser.timeout, 90);
+  assert.ok(beginAgain.instructions.some(line => line.includes('timeout: 90')));
+  assert.ok(beginAgain.instructions.some(line => line.includes('待确认卡保留可答')));
+  const oldTimeout = harness.guard()(execOf('ask_user_question', { ...begin.askUser }, 'ask-old-timeout'));
+  assert.ok(oldTimeout?.reason.includes('timeout: 90'));
+  assert.equal(harness.guard()(execOf('ask_user_question', { ...begin.askUser, timeout: 90 }, 'ask-new-timeout')), undefined);
+
+  // 热更新关闭超时机制：提问工具优先顺序与模板恢复原行为
+  resolved.timeoutEnabled[WRITE](false);
+  const statusAfter = await callGate(harness, 'status', 'call-status-2');
+  assert.equal(statusAfter.askTool, ASK_TOOL_DEEP_PTC);
+  const beginDeep = await callGate(harness, 'begin', 'call-begin-3', { topic: 'timeout' });
+  assert.equal(beginDeep.askTool, ASK_TOOL_DEEP_PTC);
+  assert.equal(beginDeep.askUser.timeout, undefined);
+  const { timeout: _ignoredTimeout, ...nativeNoTimeout } = begin.askUser;
+  assert.equal(harness.guard()(execOf('ask_user_question', nativeNoTimeout, 'ask-disabled')), undefined);
+});
+
+test('apply 投影折叠按配置执行 recommend / pending 超时行为', async () => {
+  const recommendHarness = createHarness();
+  await apply(recommendHarness.ctx, { timeoutEnabled: true, timeoutSeconds: 12, timeoutBehavior: 'recommend' });
+  recommendHarness.start();
+  recommendHarness.feed(ACTIVATE);
+  const begin = await callGate(recommendHarness, 'begin', 'call-begin', { topic: 'rec' });
+  const args = { ...begin.askUser };
+  recommendHarness.feed(toolCall('ask_user_question', 'ask-rec', args));
+  assert.equal(recommendHarness.stateOf().pendingCard.nativeCallId, 'ask-rec');
+  assert.deepEqual(recommendHarness.stateOf().pendingCard.nativeRecommended, { q1: [args.questions[0].options[0].label] });
+  recommendHarness.feed({
+    type: 'tool/result',
+    data: { message: { toolCallId: 'ask-rec', content: [{ type: 'text', text: JSON.stringify({ pending: true, callId: 'ask-rec', message: 'pending' }) }] } },
+  });
+  assert.equal(recommendHarness.stateOf().phase, 'requirements_draft');
+  assert.equal(recommendHarness.stateOf().pendingCard, null);
+  const after = recommendHarness.stateOf();
+  recommendHarness.feed({
+    type: 'user/message',
+    data: {
+      role: 'user',
+      content: [{ type: 'text', text: JSON.stringify({ kind: 'answer_to_pending_question', tool: 'ask_user_question', callId: 'ask-rec', questions: [], answers: [{ id: 'q1', selected: ['方案B'] }] }) }],
+      source: { kind: 'user-question-reply', callId: 'ask-rec', outcome: 'answered' },
+    },
+  });
+  assert.equal(recommendHarness.stateOf(), after);
+  assert.equal(recommendHarness.stateOf().phase, 'requirements_draft');
+
+  const pendingHarness = createHarness();
+  await apply(pendingHarness.ctx, { timeoutEnabled: true, timeoutSeconds: 12, timeoutBehavior: 'pending' });
+  pendingHarness.start();
+  pendingHarness.feed(ACTIVATE);
+  const beginPending = await callGate(pendingHarness, 'begin', 'call-begin', { topic: 'pend' });
+  pendingHarness.feed(toolCall('ask_user_question', 'ask-pend', { ...beginPending.askUser }));
+  pendingHarness.feed({
+    type: 'tool/result',
+    data: { message: { toolCallId: 'ask-pend', content: [{ type: 'text', text: JSON.stringify({ pending: true, callId: 'ask-pend', message: 'pending' }) }] } },
+  });
+  assert.equal(pendingHarness.stateOf().phase, 'alignment');
+  assert.equal(pendingHarness.stateOf().pendingCard.nativeCallId, 'ask-pend');
+  pendingHarness.feed({
+    type: 'user/message',
+    data: {
+      role: 'user',
+      content: [{ type: 'text', text: JSON.stringify({ kind: 'answer_to_pending_question', tool: 'ask_user_question', callId: 'ask-pend', questions: [], answers: [{ id: 'q1', selected: ['方案A'] }] }) }],
+      source: { kind: 'user-question-reply', callId: 'ask-pend', outcome: 'answered' },
+    },
+  });
+  assert.equal(pendingHarness.stateOf().phase, 'requirements_draft');
+  assert.equal(pendingHarness.stateOf().pendingCard, null);
+});
+
+test('apply(ctx, config) 的阶段上下文注入包含实时超时摘要', async () => {
+  const harness = createHarness();
+  harness.registered.skill = { name: 'engineering-workflow', provider: 'test', content: '# skill body' };
+  await apply(harness.ctx, { timeoutEnabled: true, timeoutSeconds: 25, timeoutBehavior: 'recommend' });
+  harness.start();
+  harness.feed(ACTIVATE);
+  const decision = await harness.registered.preSteps[0](
+    { agent: { session: SESSION }, messages: [], signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [] }),
+  );
+  const context = decision.messages.find(message => message.source?.kind === 'engineering-workflow-phase');
+  assert.ok(context);
+  const text = context.content[0].text;
+  assert.ok(text.includes('ask_user_question'));
+  assert.ok(text.includes('提问卡超时：已开启（25 秒，超时行为：recommend）；调用 ask_user_question 必须传入 timeout: 25。'));
 });

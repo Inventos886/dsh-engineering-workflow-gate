@@ -26,6 +26,7 @@ function makeInjector(overrides = {}) {
     readState,
     loadSkill: async input => { calls.load += 1; return loadSkill(input); },
     resolveAskTool: overrides.resolveAskTool ?? (() => ASK_TOOL_DEEP_PTC),
+    readTimeoutConfig: overrides.readTimeoutConfig,
     logger: { warn: (...args) => calls.warnings.push(args) },
   });
   const run = async (payload = {}, base = { kind: 'enter', messages: [] }) => {
@@ -226,4 +227,48 @@ test('技能加载失败时仍注入阶段上下文', async () => {
   assert.equal(calls.warnings.length, 1);
   assert.equal(decision.messages.length, 1);
   assert.equal(decision.messages[0].source.kind, 'engineering-workflow-phase');
+});
+
+test('原生且超时开启时阶段上下文追加超时摘要，Deep PTC 或未开启时不追加', () => {
+  const state = { phase: 'alignment', trim: { design: true, coding: true, review: true } };
+  const recommend = { timeoutEnabled: true, timeoutSeconds: 30, timeoutBehavior: 'recommend' };
+  const pending = { timeoutEnabled: true, timeoutSeconds: 45, timeoutBehavior: 'pending' };
+  const disabled = { timeoutEnabled: false, timeoutSeconds: 30, timeoutBehavior: 'recommend' };
+  const nativeText = phaseContextText(state, ASK_TOOL_NATIVE, recommend);
+  assert.ok(nativeText.includes('提问卡超时：已开启（30 秒，超时行为：recommend）；调用 ask_user_question 必须传入 timeout: 30。'));
+  assert.ok(nativeText.includes('当前阶段 alignment'));
+  assert.ok(phaseContextText(state, ASK_TOOL_NATIVE, pending).includes('提问卡超时：已开启（45 秒，超时行为：pending）；调用 ask_user_question 必须传入 timeout: 45。'));
+  assert.ok(!phaseContextText(state, ASK_TOOL_NATIVE, disabled).includes('提问卡超时'));
+  assert.ok(!phaseContextText(state, ASK_TOOL_NATIVE, undefined).includes('提问卡超时'));
+  assert.ok(!phaseContextText(state, ASK_TOOL_DEEP_PTC, recommend).includes('提问卡超时'));
+});
+
+test('注入器读取实时超时配置并在阶段上下文中输出摘要，读取失败按关闭处理', async () => {
+  const state = { active: true, phase: 'alignment', skillLoaded: true, workflowSeq: 1, contextKey: '0:inactive', trim: { ...ALL_ENABLED } };
+  const config = { timeoutEnabled: true, timeoutSeconds: 20, timeoutBehavior: 'pending' };
+  const { run } = makeInjector({ readState: () => state, resolveAskTool: () => ASK_TOOL_NATIVE, readTimeoutConfig: () => config });
+  const { decision } = await run();
+  assert.equal(decision.messages.length, 1);
+  const text = decision.messages[0].content[0].text;
+  assert.ok(text.includes('提问卡超时：已开启（20 秒，超时行为：pending）；调用 ask_user_question 必须传入 timeout: 20。'));
+
+  // 配置变化后下一次注入使用新值
+  config.timeoutSeconds = 60;
+  config.timeoutBehavior = 'recommend';
+  const nextState = { ...state, phase: 'requirements_draft', contextKey: '1:alignment' };
+  const second = makeInjector({ readState: () => nextState, resolveAskTool: () => ASK_TOOL_NATIVE, readTimeoutConfig: () => config });
+  const next = await second.run();
+  assert.ok(next.decision.messages[0].content[0].text.includes('已开启（60 秒，超时行为：recommend）；调用 ask_user_question 必须传入 timeout: 60。'));
+
+  // 配置读取抛错时不阻断注入，也不输出超时摘要
+  const broken = makeInjector({
+    readState: () => state,
+    resolveAskTool: () => ASK_TOOL_NATIVE,
+    readTimeoutConfig: () => { throw new Error('config unavailable'); },
+  });
+  const failed = await broken.run();
+  assert.equal(failed.decision.messages.length, 1);
+  assert.equal(failed.decision.messages[0].source.kind, 'engineering-workflow-phase');
+  assert.ok(!failed.decision.messages[0].content[0].text.includes('提问卡超时'));
+  assert.ok(failed.calls.warnings.length > 0);
 });

@@ -9,6 +9,8 @@ window.__ModuleLoader__.load({
     const INPUT_DOCK_SLOT = 'conversation.input.dock';
     const COMMAND_VIEW_SLOT = 'conversation.chat.commandview';
     const VIEW_SLOT = 'conversation.view';
+    const SETTINGS_SLOT = 'settings.section';
+    const CONFIG_NAMESPACE = 'engineering-workflow-gate';
     const PROJECTION = 'engineeringWorkflowGate';
     const STAGE_IDS = ['requirements', 'design', 'coding', 'review', 'acceptance'];
     const TRIM_KEYS = ['design', 'coding', 'review'];
@@ -45,6 +47,9 @@ window.__ModuleLoader__.load({
     const CONTENT_PAGE_LINES = 5000;
     const META_LINES = 40;
     const EMPTY_CONTENT = { loading: false, text: '', error: '', truncated: false, path: null };
+    const DEFAULT_TIMEOUT_SETTINGS = { timeoutEnabled: false, timeoutSeconds: 120, timeoutBehavior: 'recommend' };
+    const TIMEOUT_SECONDS_MIN = 1;
+    const TIMEOUT_SECONDS_MAX = 300;
 
     const zh = {
       label: '工程化',
@@ -109,6 +114,20 @@ window.__ModuleLoader__.load({
       openFailed: '打开预览失败：{message}',
       backToList: '返回列表',
       currentTopicBadge: '当前',
+      timeoutHint: '开启后门禁优先使用 DSH 原生 timed ask_user_question 并传入超时秒数。',
+      cardSupportHint: '提示：超时时间仅支持 DSH 官方提问卡（ask_user_question），不支持为 Deep PTC 等除官方提问卡以外的提问卡配置超时时间。',
+      timeoutEnabledLabel: '启用提问卡超时机制',
+      timeoutSecondsLabel: '超时时间（秒）',
+      timeoutBehaviorLabel: '超时行为',
+      timeoutBehaviorPending: 'pending（官方 timed 语义）',
+      timeoutBehaviorRecommend: 'recommend（超时按推荐执行）',
+      timeoutSecondsError: '超时时间必须为 1–300 的整数',
+      save: '保存',
+      saving: '保存中…',
+      settingsUnavailable: '配置服务暂不可用',
+      settingsReadOnly: '当前配置为只读，无法保存',
+      saveFailed: '保存失败：{message}',
+      saveRejected: '配置写入被拒绝',
     };
     const en = {
       label: 'Engineering',
@@ -173,6 +192,20 @@ window.__ModuleLoader__.load({
       openFailed: 'Failed to open preview: {message}',
       backToList: 'Back to list',
       currentTopicBadge: 'Current',
+      timeoutHint: 'When enabled, the gate prefers the native timed ask_user_question and passes the timeout seconds.',
+      cardSupportHint: 'Note: timeout applies only to the DSH official question card (ask_user_question); setting a timeout is not supported for non-official question cards such as Deep PTC.',
+      timeoutEnabledLabel: 'Enable question-card timeout',
+      timeoutSecondsLabel: 'Timeout (seconds)',
+      timeoutBehaviorLabel: 'Timeout behavior',
+      timeoutBehaviorPending: 'pending (official timed semantics)',
+      timeoutBehaviorRecommend: 'recommend (apply recommended answer on timeout)',
+      timeoutSecondsError: 'Timeout must be an integer between 1 and 300',
+      save: 'Save',
+      saving: 'Saving…',
+      settingsUnavailable: 'Configuration service unavailable',
+      settingsReadOnly: 'Configuration is read-only',
+      saveFailed: 'Save failed: {message}',
+      saveRejected: 'Configuration write was rejected',
     };
 
     const COMMAND_VIEW_CSS = '[data-chat-flow-kind="command"]:has(.ewfg-command-hidden){display:none!important;}'
@@ -288,6 +321,21 @@ window.__ModuleLoader__.load({
       '@media (max-width:760px){.ewfg-view{overflow-y:auto;}.ewfg-cols{display:flex;flex-direction:column;overflow:visible;min-height:auto;}.ewfg-statuscol{flex:none;overflow:visible;border-right:0;border-bottom:1px solid var(--dsw-alias-border-l3,#e5e7eb);}.ewfg-listcol{flex:none;min-height:auto;border-right:0;}.ewfg-list-body{overflow:visible;}.ewfg-contentcol{min-height:auto;overflow:visible;}.ewfg-content-body{overflow:visible;}.ewfg-cols[data-has-file="false"] .ewfg-contentcol{display:none;}.ewfg-cols[data-has-file="true"] .ewfg-listcol{display:none;}.ewfg-back{display:inline-flex;}}',
       // 右侧栏打开时页面容器变窄（视口宽度仍可能大于 760px），用容器查询同样切换为窄屏互斥布局，避免内容列被压成细条。
       '@container ewfg-view (max-width:760px){.ewfg-cols{display:flex;flex-direction:column;overflow-y:auto;min-height:0;}.ewfg-statuscol{flex:none;overflow:visible;border-right:0;border-bottom:1px solid var(--dsw-alias-border-l3,#e5e7eb);}.ewfg-listcol{flex:none;min-height:auto;border-right:0;}.ewfg-list-body{overflow:visible;}.ewfg-contentcol{min-height:auto;overflow:visible;}.ewfg-content-body{overflow:visible;}.ewfg-cols[data-has-file="false"] .ewfg-contentcol{display:none;}.ewfg-cols[data-has-file="true"] .ewfg-listcol{display:none;}.ewfg-back{display:inline-flex;}}',
+      '.ewfg-settings{box-sizing:border-box;display:flex;flex-direction:column;gap:12px;max-width:560px;padding:4px 0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary,inherit);}',
+      '.ewfg-settings-title{font-weight:600;font-size:14px;line-height:22px;}',
+      '.ewfg-settings-row{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:30px;}',
+      '.ewfg-settings-label{color:var(--dsw-alias-label-primary,inherit);}',
+      '.ewfg-settings-input{box-sizing:border-box;width:96px;height:28px;padding:0 8px;border:1px solid var(--dsw-alias-border-l3,#c9ccd1);border-radius:6px;background:var(--dsw-alias-bg-base,transparent);color:var(--dsw-alias-label-primary,inherit);font:inherit;}',
+      '.ewfg-settings-select{box-sizing:border-box;min-width:180px;height:28px;padding:0 8px;border:1px solid var(--dsw-alias-border-l3,#c9ccd1);border-radius:6px;background:var(--dsw-alias-bg-base,transparent);color:var(--dsw-alias-label-primary,inherit);font:inherit;}',
+      '.ewfg-settings-input:disabled,.ewfg-settings-select:disabled{opacity:.55;}',
+      '.ewfg-settings-btn{box-sizing:border-box;height:30px;padding:0 14px;border:1px solid var(--dsw-alias-border-l3,#c9ccd1);border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:12px;line-height:18px;cursor:pointer;}',
+      '.ewfg-settings-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,transparent);}',
+      '.ewfg-settings-btn:disabled{cursor:default;opacity:.45;}',
+      '.ewfg-settings-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#247bbf));outline-offset:2px;}',
+      '.ewfg-settings-actions{display:flex;align-items:center;gap:8px;}',
+      '.ewfg-settings-hint{margin:0;color:var(--dsw-alias-label-tertiary,inherit);font-size:12px;line-height:18px;overflow-wrap:anywhere;}',
+      '.ewfg-settings-error{color:var(--dsw-alias-state-error-primary,#c0392b);font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;}',
+      '.ewfg-settings-warn{color:var(--dsw-alias-state-warn-label,#b45309);font-size:12px;line-height:18px;overflow-wrap:anywhere;}',
     ].join('');
 
     function fallbackT(key, vars) {
@@ -316,6 +364,54 @@ window.__ModuleLoader__.load({
 
     function isNotFoundError(error) {
       return !!(error && (error.code === 'workspace-file/not-found' || error.code === 'not-found'));
+    }
+
+    function readConfigFormSnapshot(form) {
+      if (!form || typeof form !== 'object') return null;
+      try {
+        if (typeof form.getSnapshot === 'function') {
+          const snapshot = form.getSnapshot();
+          if (snapshot && typeof snapshot === 'object') return snapshot;
+        }
+      } catch (_error) { /* 读取快照失败按不可用处理 */ }
+      if (form.snapshot && typeof form.snapshot === 'object') return form.snapshot;
+      if (typeof form.status === 'string' || form.value !== undefined || form.revision !== undefined || form.writable !== undefined) return form;
+      return null;
+    }
+
+    function resolveSubscribedSnapshot(next, form) {
+      if (next && typeof next === 'object' && (next.status !== undefined || next.value !== undefined || next.revision !== undefined || next.writable !== undefined)) return next;
+      return readConfigFormSnapshot(form);
+    }
+
+    function parseTimeoutSecondsInput(raw) {
+      if (typeof raw === 'number') {
+        return Number.isSafeInteger(raw) && raw >= TIMEOUT_SECONDS_MIN && raw <= TIMEOUT_SECONDS_MAX ? raw : null;
+      }
+      const text = raw === undefined || raw === null ? '' : String(raw).trim();
+      if (!/^[0-9]+$/.test(text)) return null;
+      const value = Number(text);
+      if (!Number.isSafeInteger(value) || value < TIMEOUT_SECONDS_MIN || value > TIMEOUT_SECONDS_MAX) return null;
+      return value;
+    }
+
+    function normalizeSavedSettings(value) {
+      const raw = value && typeof value === 'object' ? value : {};
+      const seconds = parseTimeoutSecondsInput(raw.timeoutSeconds);
+      return {
+        timeoutEnabled: raw.timeoutEnabled === true,
+        timeoutSeconds: seconds === null ? DEFAULT_TIMEOUT_SETTINGS.timeoutSeconds : seconds,
+        timeoutBehavior: raw.timeoutBehavior === 'pending' || raw.timeoutBehavior === 'recommend' ? raw.timeoutBehavior : DEFAULT_TIMEOUT_SETTINGS.timeoutBehavior,
+      };
+    }
+
+    function settingsDraftFromValue(value) {
+      const saved = normalizeSavedSettings(value);
+      return {
+        timeoutEnabled: saved.timeoutEnabled,
+        timeoutSeconds: String(saved.timeoutSeconds),
+        timeoutBehavior: saved.timeoutBehavior,
+      };
     }
 
     function safeProjectionValue(useProjection) {
@@ -1135,6 +1231,209 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function GateSettingsSection(props) {
+      const tr = typeof props.t === 'function' ? props.t : fallbackT;
+      const configForm = props.configForm;
+      const initialSnapshot = readConfigFormSnapshot(configForm);
+      const [formState, setFormState] = React.useState(function initFormState() { return initialSnapshot; });
+      const [fields, setFields] = React.useState(function initFields() { return settingsDraftFromValue(initialSnapshot && initialSnapshot.value); });
+      const [saving, setSaving] = React.useState(false);
+      const [saveError, setSaveError] = React.useState('');
+      const [fieldError, setFieldError] = React.useState('');
+      const mountedRef = React.useRef(true);
+      const dirtyRef = React.useRef(false);
+      const savingRef = React.useRef(false);
+
+      React.useEffect(function manageFormSubscription() {
+        mountedRef.current = true;
+        if (!configForm || typeof configForm.subscribe !== 'function') {
+          return function cleanupMounted() { mountedRef.current = false; };
+        }
+        const listener = function onFormSnapshot(next) {
+          if (!mountedRef.current) return;
+          const snapshot = resolveSubscribedSnapshot(next, configForm);
+          if (!snapshot) return;
+          setFormState(snapshot);
+          if (!dirtyRef.current) setFields(settingsDraftFromValue(snapshot.value));
+        };
+        let unsubscribe;
+        try {
+          unsubscribe = configForm.subscribe(listener);
+        } catch (_error) {
+          unsubscribe = undefined;
+        }
+        return function cleanupSubscription() {
+          mountedRef.current = false;
+          if (typeof unsubscribe === 'function') {
+            try { unsubscribe(); } catch (_error) { /* 取消订阅失败不影响卸载 */ }
+          }
+        };
+      }, [configForm]);
+
+      const snapshot = formState || readConfigFormSnapshot(configForm);
+      const status = snapshot ? (typeof snapshot.status === 'string' ? snapshot.status : 'ready') : 'unavailable';
+      const writable = snapshot ? snapshot.writable !== false : false;
+      const controlsDisabled = saving || !writable;
+
+      const updateField = function updateField(name, value) {
+        dirtyRef.current = true;
+        setFields(function merge(previous) {
+          const next = {
+            timeoutEnabled: previous.timeoutEnabled,
+            timeoutSeconds: previous.timeoutSeconds,
+            timeoutBehavior: previous.timeoutBehavior,
+          };
+          next[name] = value;
+          return next;
+        });
+      };
+
+      const finishSaving = function finishSaving() {
+        savingRef.current = false;
+        if (mountedRef.current) setSaving(false);
+      };
+
+      const failSave = function failSave(reason) {
+        savingRef.current = false;
+        if (!mountedRef.current) return;
+        setSaving(false);
+        setSaveError(tr('saveFailed', { message: remoteErrorMessage(reason) }));
+      };
+
+      const saveSettings = function saveSettings() {
+        if (savingRef.current || status !== 'ready' || !writable) return;
+        if (!configForm || typeof configForm.mutate !== 'function') {
+          setSaveError(tr('settingsUnavailable'));
+          return;
+        }
+        const seconds = parseTimeoutSecondsInput(fields.timeoutSeconds);
+        if (seconds === null) {
+          setFieldError(tr('timeoutSecondsError'));
+          return;
+        }
+        setFieldError('');
+        setSaveError('');
+        const enabled = fields.timeoutEnabled === true;
+        const behavior = fields.timeoutBehavior === 'pending' ? 'pending' : 'recommend';
+        const revision = snapshot ? snapshot.revision : undefined;
+        savingRef.current = true;
+        setSaving(true);
+        const ops = [
+          { op: 'set', path: ['timeoutEnabled'], value: enabled },
+          { op: 'set', path: ['timeoutSeconds'], value: seconds },
+          { op: 'set', path: ['timeoutBehavior'], value: behavior },
+        ];
+        let mutated;
+        try {
+          mutated = configForm.mutate(ops, revision);
+        } catch (reason) {
+          failSave(reason);
+          return;
+        }
+        Promise.resolve(mutated).then(function onMutated(ok) {
+          if (!mountedRef.current) return;
+          if (ok === false) {
+            failSave(tr('saveRejected'));
+            return;
+          }
+          dirtyRef.current = false;
+          setFields({ timeoutEnabled: enabled, timeoutSeconds: String(seconds), timeoutBehavior: behavior });
+          const refreshed = readConfigFormSnapshot(configForm);
+          if (refreshed) setFormState(refreshed);
+          setSaveError('');
+          finishSaving();
+        }, function onMutateFailure(reason) {
+          failSave(reason);
+        });
+      };
+
+      const rootChildren = [];
+      rootChildren.push(h('div', { key: 'title', className: 'ewfg-settings-title' }, tr('settingsTitle')));
+      rootChildren.push(h('div', { key: 'card-support', className: 'ewfg-settings-warn', role: 'note' }, tr('cardSupportHint')));
+      if (!snapshot || status === 'unavailable') {
+        rootChildren.push(h('div', { key: 'unavailable', className: 'ewfg-settings-hint ewfg-settings-unavailable', role: 'status' }, tr('settingsUnavailable')));
+      } else if (status === 'loading') {
+        rootChildren.push(h('div', { key: 'loading', className: 'ewfg-settings-hint ewfg-settings-loading', role: 'status' }, tr('loading')));
+      } else {
+        rootChildren.push(h('p', { key: 'hint', className: 'ewfg-settings-hint' }, tr('timeoutHint')));
+        if (!writable) {
+          rootChildren.push(h('div', { key: 'readonly', className: 'ewfg-settings-hint ewfg-settings-readonly', role: 'status' }, tr('settingsReadOnly')));
+        }
+        rootChildren.push(h('div', { key: 'timeout-enabled', className: 'ewfg-settings-row' },
+          h('span', { className: 'ewfg-settings-label' }, tr('timeoutEnabledLabel')),
+          renderSwitch({
+            label: tr('timeoutEnabledLabel'),
+            checked: fields.timeoutEnabled === true,
+            disabled: controlsDisabled,
+            className: 'ewfg-switch ewfg-settings-switch',
+            extraProps: { 'data-setting': 'timeoutEnabled' },
+            onClick: function toggleTimeout() { updateField('timeoutEnabled', fields.timeoutEnabled !== true); },
+          })
+        ));
+        rootChildren.push(h('div', { key: 'timeout-seconds', className: 'ewfg-settings-row' },
+          h('label', { className: 'ewfg-settings-label', htmlFor: 'ewfg-timeout-seconds' }, tr('timeoutSecondsLabel')),
+          h('input', {
+            id: 'ewfg-timeout-seconds',
+            type: 'number',
+            min: TIMEOUT_SECONDS_MIN,
+            max: TIMEOUT_SECONDS_MAX,
+            step: 1,
+            className: 'ewfg-settings-input ewfg-settings-seconds',
+            value: fields.timeoutSeconds,
+            disabled: controlsDisabled,
+            'aria-label': tr('timeoutSecondsLabel'),
+            'data-setting': 'timeoutSeconds',
+            onChange: function onSecondsChange(event) {
+              const value = event && event.target ? event.target.value : '';
+              updateField('timeoutSeconds', typeof value === 'string' ? value : String(value));
+            },
+          })
+        ));
+        rootChildren.push(h('div', { key: 'timeout-behavior', className: 'ewfg-settings-row' },
+          h('label', { className: 'ewfg-settings-label', htmlFor: 'ewfg-timeout-behavior' }, tr('timeoutBehaviorLabel')),
+          h('select', {
+            id: 'ewfg-timeout-behavior',
+            className: 'ewfg-settings-select',
+            value: fields.timeoutBehavior,
+            disabled: controlsDisabled,
+            'aria-label': tr('timeoutBehaviorLabel'),
+            'data-setting': 'timeoutBehavior',
+            onChange: function onBehaviorChange(event) {
+              const value = event && event.target ? event.target.value : '';
+              updateField('timeoutBehavior', value === 'pending' ? 'pending' : 'recommend');
+            },
+          },
+            h('option', { key: 'pending', value: 'pending' }, tr('timeoutBehaviorPending')),
+            h('option', { key: 'recommend', value: 'recommend' }, tr('timeoutBehaviorRecommend'))
+          )
+        ));
+        if (fieldError !== '') {
+          rootChildren.push(h('div', { key: 'field-error', className: 'ewfg-settings-error ewfg-settings-field-error', role: 'alert' }, fieldError));
+        }
+        if (saveError !== '') {
+          rootChildren.push(h('div', { key: 'save-error', className: 'ewfg-settings-error ewfg-settings-save-error', role: 'alert' }, saveError));
+        }
+        rootChildren.push(h('div', { key: 'actions', className: 'ewfg-settings-actions' },
+          h('button', {
+            type: 'button',
+            className: 'ewfg-settings-btn ewfg-settings-save',
+            disabled: saving || !writable,
+            onClick: saveSettings,
+          }, saving ? tr('saving') : tr('save'))
+        ));
+      }
+
+      return h(React.Fragment, null,
+        h('style', { key: 'style' }, CSS),
+        h('div', {
+          key: 'settings',
+          className: 'ewfg-settings',
+          'data-config-status': status,
+          'data-writable': writable ? 'true' : 'false',
+        }, rootChildren)
+      );
+    }
+
     function HiddenGateCommandRow(props) {
       if (props && props.node && props.node.outcome && props.node.outcome.kind === 'error') {
         const text = props.node.outcome.text || (props.t && typeof props.t === 'function' ? props.t('commandFailed') : 'Command failed');
@@ -1549,6 +1848,29 @@ window.__ModuleLoader__.load({
           } catch (_error) { /* 工程化页面暂不可用 */ }
         });
       } catch (_error) { /* 文件或侧边栏服务不可用时不注册页面 */ }
+
+      try {
+        ctx.inject(['configForms'], function injectSettings(child) {
+          const configForms = child.configForms;
+          if (!configForms || typeof configForms.get !== 'function') return;
+          let configForm;
+          try { configForm = configForms.get(CONFIG_NAMESPACE); } catch (_error) { configForm = undefined; }
+          try {
+            child.slots.inject(SETTINGS_SLOT, function registerSettingsSection() {
+              return child.slots.register({
+                name: SETTINGS_SLOT,
+                id: 'engineering-workflow',
+                order: 30,
+                locale: NS,
+                label: function settingsSectionLabel() { return boundT('settingsTitle'); },
+                inject: function injectedSettingsProps() {
+                  return { configForm: configForm };
+                },
+              }, GateSettingsSection);
+            });
+          } catch (_error) { /* 设置分区暂不可用 */ }
+        });
+      } catch (_error) { /* 配置或设置服务不可用时不注册设置分区 */ }
     }
 
     const internals = {
@@ -1564,6 +1886,12 @@ window.__ModuleLoader__.load({
       errorText: errorText,
       remoteErrorMessage: remoteErrorMessage,
       isNotFoundError: isNotFoundError,
+      DEFAULT_TIMEOUT_SETTINGS: DEFAULT_TIMEOUT_SETTINGS,
+      TIMEOUT_SECONDS_MIN: TIMEOUT_SECONDS_MIN,
+      TIMEOUT_SECONDS_MAX: TIMEOUT_SECONDS_MAX,
+      parseTimeoutSecondsInput: parseTimeoutSecondsInput,
+      normalizeSavedSettings: normalizeSavedSettings,
+      settingsDraftFromValue: settingsDraftFromValue,
       normalizeView: normalizeView,
       normalizeTrim: normalizeTrim,
       stageEnabled: stageEnabled,

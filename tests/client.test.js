@@ -187,6 +187,7 @@ function createFakeContext(options = {}) {
     openResource: [],
     listCalls: [],
     readCalls: [],
+    configFormGet: [],
   };
   const execute = async (...args) => {
     calls.execute.push(args);
@@ -212,7 +213,23 @@ function createFakeContext(options = {}) {
     ? null
     : options.sidebarRight !== undefined
       ? options.sidebarRight
-      : { openResource: (...args) => { calls.openResource.push(args); } };
+      : {
+        openResource: (...args) => { calls.openResource.push(args); },
+        mounted: {
+          getSnapshot: () => (Object.prototype.hasOwnProperty.call(options, 'mountedSessionId') ? options.mountedSessionId : 'session-1'),
+        },
+      };
+  const configForm = Object.prototype.hasOwnProperty.call(options, 'configForm') ? options.configForm : createFakeConfigForm();
+  const configForms = options.configForms === null
+    ? null
+    : options.configForms !== undefined
+      ? options.configForms
+      : {
+        get(namespace) {
+          calls.configFormGet.push(namespace);
+          return configForm;
+        },
+      };
   const slots = {
     inject(owner, factory) {
       calls.slotInjections.push(owner);
@@ -246,6 +263,14 @@ function createFakeContext(options = {}) {
     inject(deps, callback) {
       assert.equal(Array.isArray(deps), true);
       calls.injectDeps.push(deps.join(','));
+      if (deps.includes('configForms')) {
+        if (options.settingsReady === false || configForms === null) return undefined;
+        if (options.settingsInjectThrows === true) throw new Error('settings inject failed');
+        return callback({
+          configForms,
+          slots,
+        });
+      }
       if (deps.includes('remote:commands')) {
         if (options.commandsReady === false) return undefined;
         return callback({ remote: { commands: { execute } }, slots });
@@ -264,6 +289,77 @@ function createFakeContext(options = {}) {
     },
   };
   return { ctx, calls, workspaceFiles, sidebarRight };
+}
+
+function createFakeConfigForm(options = {}) {
+  const calls = { mutate: [], subscribe: 0, unsubscribe: 0 };
+  const state = {
+    status: options.status || 'ready',
+    value: {
+      timeoutEnabled: options.timeoutEnabled === true,
+      timeoutSeconds: options.timeoutSeconds !== undefined ? options.timeoutSeconds : 120,
+      timeoutBehavior: options.timeoutBehavior || 'recommend',
+      ...(options.value || {}),
+    },
+    revision: options.revision || 'rev-1',
+    writable: options.writable !== false,
+  };
+  let revisionCounter = 1;
+  const listeners = new Set();
+  function applyOps(ops) {
+    if (!Array.isArray(ops)) return;
+    for (const op of ops) {
+      if (op && op.op === 'set' && Array.isArray(op.path) && op.path.length === 1) state.value[op.path[0]] = op.value;
+    }
+    revisionCounter += 1;
+    state.revision = 'rev-' + revisionCounter;
+  }
+  function notify() {
+    const snapshot = form.getSnapshot();
+    for (const listener of [...listeners]) listener(snapshot);
+  }
+  const form = {
+    calls,
+    state,
+    getSnapshot() {
+      return { status: state.status, value: { ...state.value }, revision: state.revision, writable: state.writable };
+    },
+    subscribe(listener) {
+      calls.subscribe += 1;
+      listeners.add(listener);
+      return () => {
+        calls.unsubscribe += 1;
+        listeners.delete(listener);
+      };
+    },
+    mutate(ops, revision) {
+      calls.mutate.push({ ops: JSON.parse(JSON.stringify(ops)), revision });
+      if (options.mutateThrows) throw new Error('mutate failed');
+      if (options.mutateFalse) return Promise.resolve(false);
+      if (typeof options.deferred === 'function') {
+        return new Promise((resolve, reject) => {
+          options.deferred({
+            resolve(value) {
+              if (value !== false) {
+                applyOps(ops);
+                notify();
+              }
+              resolve(value);
+            },
+            reject,
+          });
+        });
+      }
+      applyOps(ops);
+      notify();
+      return Promise.resolve(true);
+    },
+    emit(next) {
+      if (next && typeof next === 'object') Object.assign(state, next);
+      notify();
+    },
+  };
+  return form;
 }
 
 function baseView(overrides = {}) {
@@ -333,7 +429,7 @@ async function settle() {
   await Promise.resolve();
 }
 
-test('client bundle 声明插件、注册 locale 与三个槽位并保留命令隐藏逻辑', () => {
+test('client bundle 声明插件、注册 locale 与四个槽位并保留命令隐藏逻辑', () => {
   const { config } = loadClientBundle();
   assert.equal(config.id, 'dsh-engineering-workflow-gate');
   const fakeReact = createFakeReact();
@@ -350,12 +446,18 @@ test('client bundle 声明插件、注册 locale 与三个槽位并保留命令�
   assert.equal(calls.locale.catalog.en.label, 'Engineering');
   assert.equal(calls.locale.catalog.zh.viewTab, '工程化');
   assert.equal(calls.locale.catalog.en.viewTab, 'Engineering');
-  assert.deepEqual(calls.injectDeps.sort(), ['remote,remote:commands', 'remote,remote:workspaceFiles,sidebarRight']);
+  assert.deepEqual(calls.injectDeps.sort(), [
+    'configForms',
+    'remote,remote:commands',
+    'remote,remote:workspaceFiles,sidebarRight',
+  ]);
   assert.deepEqual(calls.slots.map(slot => slot.definition.name).sort(), [
     'conversation.chat.commandview',
     'conversation.input.dock',
     'conversation.view',
+    'settings.section',
   ]);
+  assert.deepEqual(calls.configFormGet, ['engineering-workflow-gate']);
 
   const commandRowSlot = calls.slots.find(slot => slot.definition.name === 'conversation.chat.commandview');
   assert.ok(commandRowSlot);
@@ -397,16 +499,31 @@ test('服务未就绪时不注册工程化页面，注水异常不阻断其他�
   assert.deepEqual(ready.calls.slots.map(slot => slot.definition.name).sort(), [
     'conversation.chat.commandview',
     'conversation.input.dock',
+    'settings.section',
   ]);
 
   const sidebarMissing = createFakeContext({ sidebarRight: null });
   plugin.apply(sidebarMissing.ctx);
   assert.ok(!sidebarMissing.calls.slots.some(slot => slot.definition.name === 'conversation.view'));
+  assert.ok(sidebarMissing.calls.slots.some(slot => slot.definition.name === 'settings.section'));
 
   const throwing = createFakeContext({ injectThrows: true });
   assert.doesNotThrow(() => plugin.apply(throwing.ctx));
   assert.ok(!throwing.calls.slots.some(slot => slot.definition.name === 'conversation.view'));
   assert.ok(throwing.calls.slots.some(slot => slot.definition.name === 'conversation.input.dock'));
+  assert.ok(throwing.calls.slots.some(slot => slot.definition.name === 'settings.section'));
+
+  const noConfigForms = createFakeContext({ configForms: null });
+  assert.doesNotThrow(() => plugin.apply(noConfigForms.ctx));
+  assert.ok(!noConfigForms.calls.slots.some(slot => slot.definition.name === 'settings.section'));
+  assert.ok(noConfigForms.calls.slots.some(slot => slot.definition.name === 'conversation.input.dock'));
+  assert.ok(noConfigForms.calls.slots.some(slot => slot.definition.name === 'conversation.view'));
+
+  const settingsThrow = createFakeContext({ settingsInjectThrows: true });
+  assert.doesNotThrow(() => plugin.apply(settingsThrow.ctx));
+  assert.ok(!settingsThrow.calls.slots.some(slot => slot.definition.name === 'settings.section'));
+  assert.ok(settingsThrow.calls.slots.some(slot => slot.definition.name === 'conversation.input.dock'));
+  assert.ok(settingsThrow.calls.slots.some(slot => slot.definition.name === 'conversation.view'));
 });
 
 function setupDock(options = {}) {
@@ -1257,10 +1374,259 @@ test('轻量 Markdown 支持 GFM 表格、对齐与单元格内行内格式', ()
   assert.ok(!unsafeNodes.some(node => node && typeof node === 'object' && node.type === 'script'));
   assert.ok(textContent(unsafe).includes('<script>x</script>'));
 });
+function setupSettings(options = {}) {
+  const { config, sandbox } = loadClientBundle();
+  const fakeReact = createFakeReact();
+  const plugin = config.factory(() => fakeReact.react);
+  const form = Object.prototype.hasOwnProperty.call(options, 'configForm')
+    ? options.configForm
+    : createFakeConfigForm(options.form || {});
+  const { ctx, calls } = createFakeContext({ ...options, configForm: form });
+  plugin.apply(ctx);
+  const slot = calls.slots.find(entry => entry.definition.name === 'settings.section');
+  const injected = slot.definition.inject();
+  const state = { lang: options.lang || 'zh' };
+  function render(extra = {}) {
+    const props = {
+      t: makeTranslator(calls.locale.catalog[state.lang]),
+      ...injected,
+      ...(options.props || {}),
+      ...extra,
+    };
+    fakeReact.beginRender();
+    const tree = slot.component(props);
+    fakeReact.flushEffects();
+    return flatten(tree);
+  }
+  return { config, sandbox, fakeReact, plugin, ctx, calls, slot, injected, form, state, render };
+}
+
+test('DSH Settings 工程化设置分区注册、渲染配置字段并处理加载/不可用/只读状态', () => {
+  const env = setupSettings();
+  assert.equal(env.slot.definition.name, 'settings.section');
+  assert.equal(env.slot.definition.id, 'engineering-workflow');
+  assert.equal(env.slot.definition.order, 30);
+  assert.equal(env.slot.definition.locale, 'engineering-workflow-gate');
+  assert.equal(env.slot.definition.label(), '工程化设置');
+  assert.deepEqual(env.calls.configFormGet, ['engineering-workflow-gate']);
+  assert.deepEqual(Object.keys(env.injected), ['configForm']);
+
+  let nodes = env.render();
+  const css = String(findNode(nodes, node => node.type === 'style').children[0]);
+  assert.ok(css.includes('.ewfg-settings-warn'));
+  assert.ok(css.includes('--dsw-alias-state-warn-label,#b45309'));
+  assert.ok(!css.includes('.ewfg-settings-red-hint'));
+  assert.ok(textContent(nodes).includes('工程化设置'));
+  assert.ok(textContent(nodes).includes('启用提问卡超时机制'));
+  const warn = findNode(nodes, node => hasClass(node, 'ewfg-settings-warn'));
+  assert.ok(warn);
+  assert.equal(warn.props.role, 'note');
+  assert.ok(textContent(warn).includes('仅支持 DSH 官方提问卡'));
+  assert.ok(textContent(warn).includes('不支持为 Deep PTC 等除官方提问卡以外的提问卡配置超时时间'));
+  assert.ok(!textContent(nodes).includes('检测到 deep-ptc'));
+  const toggle = findNode(nodes, node => node.props && node.props['data-setting'] === 'timeoutEnabled');
+  assert.equal(toggle.props.role, 'switch');
+  assert.equal(toggle.props['aria-checked'], false);
+  const seconds = findNode(nodes, node => node.props && node.props['data-setting'] === 'timeoutSeconds');
+  assert.equal(seconds.props.value, '120');
+  const behavior = findNode(nodes, node => node.props && node.props['data-setting'] === 'timeoutBehavior');
+  assert.equal(behavior.props.value, 'recommend');
+  const optionTexts = findAllNodes(nodes, node => node.type === 'option').map(textContent);
+  assert.deepEqual(optionTexts, ['pending（官方 timed 语义）', 'recommend（超时按推荐执行）']);
+  const save = findNode(nodes, node => hasClass(node, 'ewfg-settings-save'));
+  assert.equal(save.props.disabled, false);
+  assert.equal(textContent(save), '保存');
+
+  const enNodes = env.render({ t: makeTranslator(env.calls.locale.catalog.en) });
+  assert.ok(textContent(enNodes).includes('Enable question-card timeout'));
+  assert.ok(textContent(enNodes).includes('official question card'));
+  assert.equal(env.slot.definition.label() === '工程化设置', true);
+
+  const loadingEnv = setupSettings({ form: { status: 'loading' } });
+  const loadingNodes = loadingEnv.render();
+  assert.ok(textContent(loadingNodes).includes('加载中'));
+  assert.ok(findNode(loadingNodes, node => hasClass(node, 'ewfg-settings-warn')));
+  assert.equal(findNode(loadingNodes, node => hasClass(node, 'ewfg-settings-save')), undefined);
+
+  const unavailableEnv = setupSettings({ form: { status: 'unavailable' } });
+  assert.ok(textContent(unavailableEnv.render()).includes('配置服务暂不可用'));
+  const nullFormEnv = setupSettings({ configForm: null });
+  assert.ok(textContent(nullFormEnv.render()).includes('配置服务暂不可用'));
+
+  const readonlyEnv = setupSettings({ form: { writable: false } });
+  const readonlyNodes = readonlyEnv.render();
+  assert.ok(textContent(readonlyNodes).includes('只读'));
+  assert.equal(findNode(readonlyNodes, node => node.props && node.props['data-setting'] === 'timeoutEnabled').props.disabled, true);
+  assert.equal(findNode(readonlyNodes, node => node.props && node.props['data-setting'] === 'timeoutSeconds').props.disabled, true);
+  assert.equal(findNode(readonlyNodes, node => node.props && node.props['data-setting'] === 'timeoutBehavior').props.disabled, true);
+  assert.equal(findNode(readonlyNodes, node => hasClass(node, 'ewfg-settings-save')).props.disabled, true);
+});
+
+test('设置页校验超时秒数，保存调用 mutate 并处理保存中/失败状态', async () => {
+  const env = setupSettings();
+  let nodes = env.render();
+  const badValues = ['0', '301', 'abc', '1.5', ''];
+  for (const bad of badValues) {
+    findNode(nodes, node => node.props && node.props['data-setting'] === 'timeoutSeconds').props.onChange({ target: { value: bad } });
+    nodes = env.render();
+    findNode(nodes, node => hasClass(node, 'ewfg-settings-save')).props.onClick();
+    nodes = env.render();
+    const error = findNode(nodes, node => hasClass(node, 'ewfg-settings-field-error'));
+    assert.ok(error, 'invalid seconds must show field error: ' + bad);
+    assert.equal(error.props.role, 'alert');
+    assert.ok(textContent(error).includes('1–300'));
+    assert.equal(env.form.calls.mutate.length, 0);
+  }
+
+  findNode(nodes, node => node.props && node.props['data-setting'] === 'timeoutSeconds').props.onChange({ target: { value: '45' } });
+  nodes = env.render();
+  findNode(nodes, node => node.props && node.props['data-setting'] === 'timeoutBehavior').props.onChange({ target: { value: 'pending' } });
+  nodes = env.render();
+  findNode(nodes, node => hasClass(node, 'ewfg-settings-save')).props.onClick();
+  await settle();
+  nodes = env.render();
+  assert.deepEqual(plain(env.form.calls.mutate[0]), {
+    ops: [
+      { op: 'set', path: ['timeoutEnabled'], value: false },
+      { op: 'set', path: ['timeoutSeconds'], value: 45 },
+      { op: 'set', path: ['timeoutBehavior'], value: 'pending' },
+    ],
+    revision: 'rev-1',
+  });
+  assert.equal(env.calls.execute.length, 0);
+  assert.equal(findNode(nodes, node => hasClass(node, 'ewfg-settings-field-error')), undefined);
+  assert.equal(findNode(nodes, node => hasClass(node, 'ewfg-settings-save')).props.disabled, false);
+
+  let releaseMutate;
+  const deferredEnv = setupSettings({ form: { deferred(control) { releaseMutate = control; } } });
+  let deferredNodes = deferredEnv.render();
+  findNode(deferredNodes, node => hasClass(node, 'ewfg-settings-save')).props.onClick();
+  await settle();
+  deferredNodes = deferredEnv.render();
+  const savingButton = findNode(deferredNodes, node => hasClass(node, 'ewfg-settings-save'));
+  assert.equal(savingButton.props.disabled, true);
+  assert.equal(textContent(savingButton), '保存中…');
+  assert.equal(findNode(deferredNodes, node => node.props && node.props['data-setting'] === 'timeoutEnabled').props.disabled, true);
+  releaseMutate.resolve(true);
+  await settle();
+  deferredNodes = deferredEnv.render();
+  assert.equal(textContent(findNode(deferredNodes, node => hasClass(node, 'ewfg-settings-save'))), '保存');
+
+  const falseEnv = setupSettings({ form: { mutateFalse: true } });
+  let falseNodes = falseEnv.render();
+  findNode(falseNodes, node => hasClass(node, 'ewfg-settings-save')).props.onClick();
+  await settle();
+  falseNodes = falseEnv.render();
+  const rejectError = findNode(falseNodes, node => hasClass(node, 'ewfg-settings-save-error'));
+  assert.ok(rejectError);
+  assert.equal(rejectError.props.role, 'alert');
+  assert.equal(textContent(rejectError), '保存失败：配置写入被拒绝');
+  assert.equal(findNode(falseNodes, node => hasClass(node, 'ewfg-settings-save')).props.disabled, false);
+
+  const throwEnv = setupSettings({ form: { mutateThrows: true } });
+  let throwNodes = throwEnv.render();
+  findNode(throwNodes, node => hasClass(node, 'ewfg-settings-save')).props.onClick();
+  await settle();
+  throwNodes = throwEnv.render();
+  assert.ok(textContent(findNode(throwNodes, node => hasClass(node, 'ewfg-settings-save-error'))).includes('保存失败：mutate failed'));
+});
+
+test('设置页保存超时配置不调用远程命令，始终显示黄色限制提示', async () => {
+  const env = setupSettings({
+    execute: async () => ({ ok: true, value: { commandId: 'cmd', result: { kind: 'error', text: 'remote command must not be called' } } }),
+  });
+  let nodes = env.render();
+  findNode(nodes, node => node.props && node.props['data-setting'] === 'timeoutEnabled').props.onClick();
+  nodes = env.render();
+  assert.equal(findNode(nodes, node => node.props && node.props['data-setting'] === 'timeoutEnabled').props['aria-checked'], true);
+  findNode(nodes, node => hasClass(node, 'ewfg-settings-save')).props.onClick();
+  await settle();
+  nodes = env.render();
+  assert.equal(env.calls.execute.length, 0);
+  assert.equal(env.form.calls.mutate.length, 1);
+  assert.equal(env.form.calls.mutate[0].ops[0].value, true);
+  assert.equal(findNode(nodes, node => hasClass(node, 'ewfg-settings-red-hint')), undefined);
+  const warn = findNode(nodes, node => hasClass(node, 'ewfg-settings-warn'));
+  assert.ok(warn);
+  assert.ok(textContent(warn).includes('仅支持 DSH 官方提问卡'));
+
+  // 已开启状态下保存其他字段：同样不触发远程命令，黄色提示保持显示
+  findNode(nodes, node => node.props && node.props['data-setting'] === 'timeoutSeconds').props.onChange({ target: { value: '90' } });
+  nodes = env.render();
+  findNode(nodes, node => hasClass(node, 'ewfg-settings-save')).props.onClick();
+  await settle();
+  nodes = env.render();
+  assert.equal(env.calls.execute.length, 0);
+  assert.equal(env.form.calls.mutate.length, 2);
+  assert.equal(env.form.calls.mutate[1].ops[1].value, 90);
+  assert.ok(findNode(nodes, node => hasClass(node, 'ewfg-settings-warn')));
+
+  // 关闭超时机制：不触发远程命令，提示仍显示
+  findNode(nodes, node => node.props && node.props['data-setting'] === 'timeoutEnabled').props.onClick();
+  nodes = env.render();
+  findNode(nodes, node => hasClass(node, 'ewfg-settings-save')).props.onClick();
+  await settle();
+  nodes = env.render();
+  assert.equal(env.calls.execute.length, 0);
+  assert.equal(env.form.calls.mutate.length, 3);
+  assert.ok(findNode(nodes, node => hasClass(node, 'ewfg-settings-warn')));
+  assert.equal(findNode(nodes, node => hasClass(node, 'ewfg-settings-red-hint')), undefined);
+});
+
+test('设置页订阅表单快照、保留用户草稿并在卸载时取消订阅', () => {
+  const env = setupSettings({ form: { status: 'loading' } });
+  let nodes = env.render();
+  assert.equal(env.form.calls.subscribe, 1);
+  assert.ok(textContent(nodes).includes('加载中'));
+  env.form.emit({ status: 'ready', value: { timeoutEnabled: false, timeoutSeconds: 120, timeoutBehavior: 'recommend' } });
+  nodes = env.render();
+  assert.ok(textContent(nodes).includes('启用提问卡超时机制'));
+
+  findNode(nodes, node => node.props && node.props['data-setting'] === 'timeoutSeconds').props.onChange({ target: { value: '77' } });
+  nodes = env.render();
+  env.form.emit({ value: { timeoutEnabled: false, timeoutSeconds: 120, timeoutBehavior: 'recommend' } });
+  nodes = env.render();
+  assert.equal(findNode(nodes, node => node.props && node.props['data-setting'] === 'timeoutSeconds').props.value, '77');
+
+  const followEnv = setupSettings();
+  let followNodes = followEnv.render();
+  followEnv.form.emit({ value: { timeoutEnabled: true, timeoutSeconds: 200, timeoutBehavior: 'pending' } });
+  followNodes = followEnv.render();
+  assert.equal(findNode(followNodes, node => node.props && node.props['data-setting'] === 'timeoutSeconds').props.value, '200');
+  assert.equal(findNode(followNodes, node => node.props && node.props['data-setting'] === 'timeoutEnabled').props['aria-checked'], true);
+  assert.equal(findNode(followNodes, node => node.props && node.props['data-setting'] === 'timeoutBehavior').props.value, 'pending');
+
+  env.fakeReact.unmount();
+  assert.equal(env.form.calls.unsubscribe, 1);
+  followEnv.fakeReact.unmount();
+  assert.equal(followEnv.form.calls.unsubscribe, 1);
+});
+
+test('设置辅助函数校验超时秒数并归一化已保存配置', () => {
+  const { config } = loadClientBundle();
+  const internals = config.factory(() => createFakeReact().react).__internals;
+  assert.equal(internals.parseTimeoutSecondsInput('120'), 120);
+  assert.equal(internals.parseTimeoutSecondsInput(' 30 '), 30);
+  assert.equal(internals.parseTimeoutSecondsInput(300), 300);
+  assert.equal(internals.parseTimeoutSecondsInput(1), 1);
+  assert.equal(internals.parseTimeoutSecondsInput('0'), null);
+  assert.equal(internals.parseTimeoutSecondsInput('301'), null);
+  assert.equal(internals.parseTimeoutSecondsInput('1.5'), null);
+  assert.equal(internals.parseTimeoutSecondsInput('abc'), null);
+  assert.equal(internals.parseTimeoutSecondsInput(''), null);
+  assert.equal(internals.parseTimeoutSecondsInput(true), null);
+  assert.equal(internals.parseTimeoutSecondsInput(-5), null);
+  assert.deepEqual(plain(internals.normalizeSavedSettings(undefined)), { timeoutEnabled: false, timeoutSeconds: 120, timeoutBehavior: 'recommend' });
+  assert.deepEqual(plain(internals.normalizeSavedSettings({ timeoutEnabled: true, timeoutSeconds: 999, timeoutBehavior: 'bad' })), { timeoutEnabled: true, timeoutSeconds: 120, timeoutBehavior: 'recommend' });
+  assert.deepEqual(plain(internals.normalizeSavedSettings({ timeoutEnabled: false, timeoutSeconds: 45, timeoutBehavior: 'pending' })), { timeoutEnabled: false, timeoutSeconds: 45, timeoutBehavior: 'pending' });
+  assert.equal(internals.isDeepPtcCheckResult, undefined);
+  assert.equal(internals.DEEP_PTC_CHECK_RESULT, undefined);
+});
+
 test('package.json 版本、客户端注入清单与脚本保持有效', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_FILE, 'utf8'));
   assert.equal(pkg.name, 'dsh-engineering-workflow-gate');
-  assert.equal(pkg.version, '0.3.1');
+  assert.equal(pkg.version, '0.4.0');
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.main, 'index.js');
   assert.equal(pkg.exports['./client'], './client.js');
@@ -1272,6 +1638,7 @@ test('package.json 版本、客户端注入清单与脚本保持有效', () => {
     '@deepseek-ai/dsh-client-locale',
     '@deepseek-ai/dsh-api-remotes',
     '@deepseek-ai/dsh-client-ui-sidebar-right',
+    '@deepseek-ai/dsh-client-ui-settings',
   ]);
   assert.equal(typeof pkg.scripts.test, 'string');
   assert.ok(pkg.files.includes('client.js'));

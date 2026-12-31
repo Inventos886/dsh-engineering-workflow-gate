@@ -416,3 +416,85 @@ test('validatePendingNativeAskUser 直接调用校验原生卡片参数', () => 
   assert.ok(validatePendingNativeAskUser(undefined, card).length > 0);
   assert.deepEqual(validatePendingNativeAskUser({ arguments: valid }, null), ['当前没有待确认的提问卡']);
 });
+
+test('超时开启时守卫校验 ask_user_question 的 timeout 必须等于配置秒数', () => {
+  const state = alignmentState();
+  const validAlignment = {
+    questions: [{ id: 'q1', header: '需求对齐', question: '范围？', options: [{ label: '方案A (Recommended)' }, { label: '方案B' }] }],
+  };
+  const config = { timeoutEnabled: true, timeoutSeconds: 30, timeoutBehavior: 'recommend' };
+  const options = { askToolFor: () => ASK_TOOL_NATIVE, readTimeoutConfig: () => config };
+  assert.equal(evaluateGuard(execOf('ask_user_question', { ...validAlignment, timeout: 30 }), () => state, options), undefined);
+
+  const missing = evaluateGuard(execOf('ask_user_question', validAlignment), () => state, options);
+  assert.ok(missing);
+  assert.deepEqual(missing.info, { name: 'EngineeringWorkflowGateError', code: 'EWF_GATE_DENIED' });
+  for (const needle of ['当前阶段 alignment', 'timeout: 30', '未提供（缺失）', 'workflow_gate 返回的 askUser 模板', '补全', '超时机制已开启', '应完成的下一步', '不要尝试关闭工作流开关或绕过门禁']) {
+    assert.ok(missing.reason.includes(needle), `reason should include ${JSON.stringify(needle)}: ${missing.reason}`);
+  }
+  for (const badTimeout of [29, 31, 0, -1, 30.5, '30', null, true]) {
+    const denial = evaluateGuard(execOf('ask_user_question', { ...validAlignment, timeout: badTimeout }), () => state, options);
+    assert.ok(denial, `timeout ${String(badTimeout)} should be denied`);
+    assert.ok(denial.reason.includes('timeout: 30'));
+    assert.ok(denial.reason.includes('当前实际值'));
+    assert.ok(denial.reason.endsWith('请按应完成的下一步处理，不要尝试关闭工作流开关或绕过门禁。'));
+  }
+
+  const draft = requirementsShownState();
+  const confirmQuestions = [{
+    id: 'decision', header: '确认需求规格说明', question: '是否确认通过？',
+    options: [{ label: '确认通过 (pass)' }, { label: '需要修改 (revise)' }],
+  }];
+  assert.equal(evaluateGuard(execOf('ask_user_question', { questions: confirmQuestions, timeout: 30 }), () => draft, options), undefined);
+  const confirmMissing = evaluateGuard(execOf('ask_user_question', { questions: confirmQuestions }), () => draft, options);
+  assert.ok(confirmMissing?.reason.includes('timeout: 30'));
+  assert.ok(confirmMissing?.reason.includes('未提供（缺失）'));
+});
+
+test('超时关闭或配置读取失败时不校验 timeout，Deep PTC ask_user 卡片路径不要求 timeout', () => {
+  const state = alignmentState();
+  const validAlignment = {
+    questions: [{ id: 'q1', header: '需求对齐', question: '范围？', options: [{ label: '方案A' }, { label: '方案B' }] }],
+  };
+  // 未提供 readTimeoutConfig（缺省关闭）与显式关闭均不检查 timeout
+  assert.equal(evaluateGuard(execOf('ask_user_question', validAlignment), () => state, { askToolFor: () => ASK_TOOL_NATIVE }), undefined);
+  const disabled = { timeoutEnabled: false, timeoutSeconds: 30, timeoutBehavior: 'recommend' };
+  assert.equal(evaluateGuard(execOf('ask_user_question', validAlignment), () => state, { readTimeoutConfig: () => disabled }), undefined);
+  assert.equal(evaluateGuard(execOf('ask_user_question', { ...validAlignment, timeout: 99 }), () => state, { readTimeoutConfig: () => disabled }), undefined);
+  // 配置读取异常按关闭处理，fail-open
+  assert.equal(evaluateGuard(execOf('ask_user_question', validAlignment), () => state, {
+    readTimeoutConfig: () => { throw new Error('config unavailable'); },
+  }), undefined);
+  // 超时开启但 Deep PTC ask_user 卡片路径不要求 timeout
+  const enabled = { timeoutEnabled: true, timeoutSeconds: 30, timeoutBehavior: 'recommend' };
+  const card = {
+    id: ALIGNMENT_CARD, title: '需求对齐',
+    questions: [{ id: 'q1', prompt: '范围？', type: 'single', options: [{ value: 'a', label: '方案A' }, { value: 'b', label: '方案B' }], recommended: 'a' }],
+  };
+  assert.equal(evaluateGuard(execOf('ask_user', card), () => state, { askToolFor: () => ASK_TOOL_NATIVE, readTimeoutConfig: () => enabled }), undefined);
+});
+
+test('超时开启时结构校验与 timeout 校验合并拒绝并给出完整文案', () => {
+  const state = alignmentState();
+  const config = { timeoutEnabled: true, timeoutSeconds: 30, timeoutBehavior: 'recommend' };
+  const options = { askToolFor: () => ASK_TOOL_NATIVE, readTimeoutConfig: () => config };
+  const both = evaluateGuard(execOf('ask_user_question', { questions: [] }), () => state, options);
+  assert.ok(both);
+  assert.ok(both.reason.includes('questions 至少需要 1 题'));
+  assert.ok(both.reason.includes('timeout: 30'));
+  assert.ok(both.reason.includes('未提供（缺失）'));
+  assert.ok(both.reason.endsWith('请按应完成的下一步处理，不要尝试关闭工作流开关或绕过门禁。'));
+
+  const validConfirm = {
+    questions: [{
+      id: 'decision', header: '确认', question: '确认？',
+      options: [{ label: '确认通过 (pass)' }, { label: '需要修改 (revise)' }],
+    }],
+  };
+  const draft = requirementsShownState();
+  const wrongTimeout = evaluateGuard(execOf('ask_user_question', { ...validConfirm, timeout: 10 }), () => draft, options);
+  assert.ok(wrongTimeout);
+  assert.ok(wrongTimeout.reason.includes('timeout: 30'));
+  assert.ok(wrongTimeout.reason.includes('当前实际值 10'));
+  assert.ok(!wrongTimeout.reason.includes('questions 必须包含'));
+});

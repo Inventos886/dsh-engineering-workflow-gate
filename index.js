@@ -10,11 +10,12 @@ import { ensureWorkflowSkill } from './lib/skill-install.js';
 import { createSkillInjector } from './lib/skill-inject.js';
 import { makeAskToolFor } from './lib/ask-tool.js';
 import { resolveCwd } from './lib/paths.js';
+import { Config, DEFAULT_TIMEOUT_CONFIG, readTimeoutConfig as readTimeoutConfigFrom } from './lib/config.js';
 
 export const name = 'engineering-workflow-gate';
 export const inject = ['tools', 'sessionProjections', 'commands', 'skills'];
 
-export { parseGateCommand };
+export { Config, parseGateCommand };
 
 const COMMAND_USAGE = '用法：/workflow-gate on | off | cancel | trim <design|coding|review>=<on|off>';
 
@@ -92,29 +93,41 @@ function nativeDecisionQuestion(header, question, passLabel, reviseLabel) {
   };
 }
 
+function timeoutSettings(timeoutConfig) {
+  return readTimeoutConfigFrom(timeoutConfig);
+}
+
+function addNativeTimeout(template, timeoutConfig) {
+  if (template === null) return null;
+  const config = timeoutSettings(timeoutConfig);
+  return config.timeoutEnabled === true ? { ...template, timeout: config.timeoutSeconds } : template;
+}
+
 /** 各卡片类型可直接传给 ask_user 的参数模板（id 为 workflow_gate 返回的卡片 ID）。 */
-export function askUserTemplate(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
+export function askUserTemplate(kind, cardId, askTool = ASK_TOOL_DEEP_PTC, timeoutConfig) {
   if (normalizeAskTool(askTool) === ASK_TOOL_NATIVE) {
-    if (kind === 'alignment') {
-      return {
-        questions: [
-          {
-            id: 'q1',
-            header: '需求对齐',
-            question: '<对齐问题，例如：本次需求的范围与验收标准是什么？>',
-            options: [
-              { label: '<选项一>' },
-              { label: '<选项二>' },
-            ],
-          },
-        ],
-      };
-    }
+   if (kind === 'alignment') {
+     // 原生 timed 模式推荐选项必须位于首位并在 label 中标注 (Recommended) 或（推荐），供超时 recommend 行为自动执行。
+      const alignmentTimeout = timeoutSettings(timeoutConfig);
+      const alignmentOptions = alignmentTimeout.timeoutEnabled === true
+        ? [{ label: '<推荐选项 (Recommended)>' }, { label: '<选项二>' }]
+        : [{ label: '<选项一>' }, { label: '<选项二>' }];
+     return addNativeTimeout({
+       questions: [
+         {
+           id: 'q1',
+           header: '需求对齐',
+           question: '<对齐问题，例如：本次需求的范围与验收标准是什么？>',
+            options: alignmentOptions,
+         },
+       ],
+     }, timeoutConfig);
+   }
     if (kind === 'requirements_confirm') {
-      return { questions: [nativeDecisionQuestion('确认需求规格说明', '是否确认通过需求规格说明？', '确认通过 (pass)', '需要修改 (revise)')] };
+      return addNativeTimeout({ questions: [nativeDecisionQuestion('确认需求规格说明', '是否确认通过需求规格说明？', '确认通过 (pass)', '需要修改 (revise)')] }, timeoutConfig);
     }
     if (kind === 'design_confirm') {
-      return { questions: [nativeDecisionQuestion('确认设计/实现说明', '是否确认通过设计/实现说明？请先核对设计产物：可能存在多份设计文档（design-<topic>-NN.md）', '确认通过 (pass)', '需要修改 (revise)')] };
+      return addNativeTimeout({ questions: [nativeDecisionQuestion('确认设计/实现说明', '是否确认通过设计/实现说明？请先核对设计产物：可能存在多份设计文档（design-<topic>-NN.md）', '确认通过 (pass)', '需要修改 (revise)')] }, timeoutConfig);
     }
     return null;
   }
@@ -157,20 +170,42 @@ export function askUserTemplate(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
   return null;
 }
 
+// 原生 timed 模式下按超时配置追加的填写要求（Deep PTC 卡片不受影响）。
+function timeoutInstructions(timeoutConfig) {
+  const config = timeoutSettings(timeoutConfig);
+  if (config.timeoutEnabled !== true) return [];
+  const lines = [
+    `调用 ask_user_question 时必须传入 timeout: ${config.timeoutSeconds}（当前提问卡超时设置）；timeout 必须等于该值，否则守卫会拒绝。`,
+  ];
+  if (config.timeoutBehavior === 'recommend') {
+    lines.push(
+      `超时（${config.timeoutSeconds} 秒）后返回 pending 时按推荐答案自动执行：确认卡按 pass 处理，对齐题取排在第一位且 label 含 (Recommended) 或（推荐）的推荐选项，无推荐标记的题按跳过处理，全部跳过不推进阶段；对齐题必须给出选项并在首位标注推荐项，超时自动执行后晚答被忽略。`,
+    );
+  } else {
+    lines.push(`超时（${config.timeoutSeconds} 秒）后返回 pending：待确认卡保留可答，用户晚些回答仍有效并按回答推进阶段。`);
+  }
+  return lines;
+}
+
 /** 各卡片类型的填写要求与后续步骤提示。 */
-export function instructionsFor(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
+export function instructionsFor(kind, cardId, askTool = ASK_TOOL_DEEP_PTC, timeoutConfig) {
   if (normalizeAskTool(askTool) === ASK_TOOL_NATIVE) {
-    if (kind === 'alignment') {
-      return [
-        '当前环境没有 Deep PTC 问题卡，已降级使用 DSH 原生 ask_user_question；把 askUser.questions 作为参数传入并替换占位文字',
-        '每题 id 唯一且 question 必填；options 可省略，若提供则每项 label 必填；原生问题卡不带 title/subtitle',
-        '等待用户回答对齐问题；用户回答后阶段自动进入 requirements_draft，才允许写需求规格说明',
+   if (kind === 'alignment') {
+      const alignmentLines = [
+       '当前环境没有 Deep PTC 问题卡，已降级使用 DSH 原生 ask_user_question；把 askUser.questions 作为参数传入并替换占位文字',
+       '每题 id 唯一且 question 必填；options 可省略，若提供则每项 label 必填；原生问题卡不带 title/subtitle',
+       '等待用户回答对齐问题；用户回答后阶段自动进入 requirements_draft，才允许写需求规格说明',
       ];
-    }
+      if (timeoutSettings(timeoutConfig).timeoutEnabled === true) {
+        alignmentLines.push('对齐题必须给出选项，并把推荐选项放在第一位、在 label 中标注 (Recommended) 或（推荐）');
+      }
+      return [...alignmentLines, ...timeoutInstructions(timeoutConfig)];
+   }
     if (kind === 'requirements_confirm') {
       return [
         '当前环境没有 Deep PTC 问题卡，已降级使用 DSH 原生 ask_user_question；把 askUser.questions 作为参数传入',
         'decision 为单选且不能多选，选项顺序必须把带 pass 标记的推荐项放在前面：选择 pass 按启用阶段进入下一阶段（自动跳过裁剪阶段）；选择 revise 退回 requirements_draft，需要重新申请新的确认卡并再次确认通过',
+        ...timeoutInstructions(timeoutConfig),
       ];
     }
     if (kind === 'design_confirm') {
@@ -178,6 +213,7 @@ export function instructionsFor(kind, cardId, askTool = ASK_TOOL_DEEP_PTC) {
         '当前环境没有 Deep PTC 问题卡，已降级使用 DSH 原生 ask_user_question；把 askUser.questions 作为参数传入',
         '请先核对设计产物：可能存在多份设计文档（design-<topic>-NN.md，前端、后端等可独立实现模块分别分册，小功能可一份）；确认卡问题中已提醒用户核对可能存在的多份设计文档',
         'decision 为单选且不能多选，选项顺序必须把带 pass 标记的推荐项放在前面：选择 pass 按启用阶段进入编码/审核/验收阶段（自动跳过裁剪阶段）；选择 revise 退回 design_draft，需要重新申请新的确认卡并再次确认通过',
+        ...timeoutInstructions(timeoutConfig),
       ];
     }
     return [];
@@ -221,7 +257,7 @@ function statusMessage(state, askTool) {
   return `当前阶段 ${phaseTitle(state)}：没有待确认的提问卡。下一步：${info.next}。`;
 }
 
-function resultFor(state, action, askTool) {
+function resultFor(state, action, askTool, timeoutConfig) {
   const info = describePhase(state, { askTool });
   const pending = state.pendingCard;
   const card = pending === null ? null : {
@@ -267,14 +303,14 @@ function resultFor(state, action, askTool) {
   if (card === null) {
     return { ...base, askUser: null, instructions: [], message: `当前阶段 ${phaseTitle(state)} 没有待确认的提问卡，请调用 workflow_gate status 查询状态后重试。` };
   }
-  const askUser = askUserTemplate(card.kind, card.id, askTool);
+  const askUser = askUserTemplate(card.kind, card.id, askTool, timeoutConfig);
   const callHint = normalizeAskTool(askTool) === ASK_TOOL_NATIVE
     ? `调用 ask_user_question（questions 使用 askUser 模板）并等待用户回答`
     : `调用 ask_user（id 必须为 ${card.id}，参数使用 askUser）并等待用户回答`;
   return {
     ...base,
     askUser,
-    instructions: instructionsFor(card.kind, card.id, askTool),
+    instructions: instructionsFor(card.kind, card.id, askTool, timeoutConfig),
     message: `已申请 ${card.kind} 提问卡 ${card.id}：请${callHint}；不要自行声明确认。`,
   };
 }
@@ -286,7 +322,7 @@ function rejectionMessage(state, action, askTool) {
 }
 
 /** workflow_gate 工具定义（resident：常驻 PTC 初始 SDK，不在压缩时被隔离）。 */
-export function workflowGateTool(readState, askToolFor = () => ASK_TOOL_DEEP_PTC) {
+export function workflowGateTool(readState, askToolFor = () => ASK_TOOL_DEEP_PTC, readTimeoutConfig = () => DEFAULT_TIMEOUT_CONFIG) {
   return {
     name: GATE_TOOL_NAME,
     resident: true,
@@ -324,13 +360,27 @@ export function workflowGateTool(readState, askToolFor = () => ASK_TOOL_DEEP_PTC
       const last = state.lastAction;
       const accepted = isObject(last) && last.callId === exec?.callId && last.action === action;
       if (!accepted) throw new Error(rejectionMessage(state, action, askTool));
-      return resultFor(state, action, askTool);
+      let timeoutConfig;
+      try {
+        timeoutConfig = typeof readTimeoutConfig === 'function' ? readTimeoutConfig() : undefined;
+      } catch {
+        timeoutConfig = undefined;
+      }
+      return resultFor(state, action, askTool, timeoutConfig);
     },
   };
 }
 
 /** Cordis 插件入口：注册投影、workflow_gate 工具与守卫，全部挂在 effect 上随插件卸载释放。 */
-export async function apply(ctx) {
+export async function apply(ctx, config = {}) {
+  // 所有使用点实时读取当前配置（不缓存启动快照），支持 DSH Settings 热更新；读取/校验失败回退默认配置。
+  const readTimeoutConfig = () => {
+    try {
+      return readTimeoutConfigFrom(config);
+    } catch {
+      return DEFAULT_TIMEOUT_CONFIG;
+    }
+  };
   // 安装/启用插件时检测 engineering-workflow 技能；缺失则自动安装内附技能，已存在不覆盖。
   try {
     const skill = ensureWorkflowSkill();
@@ -341,7 +391,7 @@ export async function apply(ctx) {
   // 合法 cancel 会在命令处理器运行前折叠投影，这里按 commandId 记录本次命令是否真正改变了状态，供处理器判断。
   const commandEffects = new Map();
   const foldProjection = (state, event) => {
-    const next = foldState(state, event);
+    const next = foldState(state, event, { timeoutConfig: readTimeoutConfig() });
     if (isObject(event) && event.type === 'command/run' && isObject(event.data)
       && event.data.name === GATE_COMMAND_NAME && typeof event.data.commandId === 'string') {
       const command = parseGateCommand(event.data.args);
@@ -365,9 +415,9 @@ export async function apply(ctx) {
   });
   ctx.effect(() => () => projection.dispose(), 'engineering-workflow-gate: projection');
   const readState = session => projection.stateOf(session);
-  const askToolFor = makeAskToolFor(ctx.tools);
-  ctx.effect(() => ctx.tools.register(workflowGateTool(readState, askToolFor)), 'engineering-workflow-gate: tool');
-  ctx.effect(() => ctx.tools.guard(exec => evaluateGuard(exec, readState, { askToolFor })), 'engineering-workflow-gate: guard');
+  const askToolFor = makeAskToolFor(ctx.tools, () => readTimeoutConfig().timeoutEnabled);
+  ctx.effect(() => ctx.tools.register(workflowGateTool(readState, askToolFor, readTimeoutConfig)), 'engineering-workflow-gate: tool');
+  ctx.effect(() => ctx.tools.guard(exec => evaluateGuard(exec, readState, { askToolFor, readTimeoutConfig })), 'engineering-workflow-gate: guard');
   ctx.effect(() => ctx.commands.register({
     name: GATE_COMMAND_NAME,
     description: '打开、关闭、取消工程化工作流或修改阶段裁剪配置（界面设置的宿主操作）',
@@ -386,6 +436,7 @@ export async function apply(ctx) {
     // Web 中本地技能提供者挂在预设（agent）作用域，必须带 scope: agent 才能看到用户的 engineering-workflow 技能。
     loadSkill: ({ agent, session, signal }) => ctx.skills.get(WORKFLOW_SKILL_NAME, { scope: agent, cwd: resolveCwd(session), signal }),
     resolveAskTool: askToolFor,
+    readTimeoutConfig,
     logger: ctx.logger,
   });
   ctx.effect(() => ctx.on('agent/pre-step', injectSkill), 'engineering-workflow-gate: skill-inject');
