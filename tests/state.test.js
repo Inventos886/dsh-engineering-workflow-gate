@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   ACTIONS, ASK_TOOL_DEEP_PTC, ASK_TOOL_NATIVE, CARD_KINDS, GATE_COMMAND_NAME, LEDGER_EVENT, PHASE_CONTEXT_SOURCE, PHASES,
   STAGE_IDS, applyAction, blankState, describePhase, enabledStageIds, foldState, gateView, nativeAnswersToAnswers,
-  parseGateCommand, parseGateView, parseState, stageConfigSummary, validateCardStructure, validateNativeAskStructure,
+  parseGateCommand, parseGateView, parseState, recommendedNativeAnswers, stageConfigSummary, validateCardStructure, validateNativeAskStructure,
 } from '../lib/state.js';
 
 const SKILL_USER_MESSAGE = {
@@ -97,7 +97,7 @@ function designPassedFor(trimArgs) {
 
 test('blankState 与设计文档状态结构一致', () => {
   assert.deepEqual(blankState(), {
-    v: 4, active: false, phase: 'inactive', topic: '', workflowSeq: 0, cardSeq: 0, pendingCard: null, lastAction: null, skillLoaded: false,
+    v: 5, active: false, phase: 'inactive', topic: '', workflowSeq: 0, cardSeq: 0, pendingCard: null, lastAction: null, skillLoaded: false,
     contextKey: '0:inactive', trim: { design: true, coding: true, review: true }, beforeCancel: null,
   });
 });
@@ -110,7 +110,7 @@ test('parseState 接受合法状态并拒绝非法状态', () => {
   const cancelled = foldState(requirementsDraft(), switchEvent('cancel'));
   assert.equal(parseState(cancelled).beforeCancel, 'requirements_draft');
   for (const bad of [
-    null, 1, 'x', [], { ...blankState(), v: 3 }, { ...blankState(), active: 'yes' }, { ...blankState(), skillLoaded: 'yes' },
+    null, 1, 'x', [], { ...blankState(), v: 3 }, { ...blankState(), v: 4 }, { ...blankState(), active: 'yes' }, { ...blankState(), skillLoaded: 'yes' },
     { ...blankState(), contextKey: 1 }, { ...blankState(), phase: 'unknown' }, { ...blankState(), phase: 'design_confirmed' },
     { ...blankState(), phase: 'completed' }, { ...blankState(), workflowSeq: -1 }, { ...blankState(), cardSeq: 1.5 },
     { ...blankState(), topic: 1 }, { ...blankState(), trim: null }, { ...blankState(), trim: { design: true, coding: true } },
@@ -126,8 +126,14 @@ test('parseState 接受合法状态并拒绝非法状态', () => {
   assert.throws(() => parseState({ ...blankState(), pendingCard: { id: 'x', kind: 'cancel' } }));
   assert.throws(() => parseState({ ...blankState(), pendingCard: { id: 'x', kind: 'alignment', shownRev: -1 } }));
   assert.throws(() => parseState({ ...blankState(), pendingCard: { id: 'x', kind: 'alignment', nativeCallId: '' } }));
+  assert.throws(() => parseState({ ...blankState(), pendingCard: { id: 'x', kind: 'alignment', nativeRecommended: null } }));
+  assert.throws(() => parseState({ ...blankState(), pendingCard: { id: 'x', kind: 'alignment', nativeRecommended: [] } }));
+  assert.throws(() => parseState({ ...blankState(), pendingCard: { id: 'x', kind: 'alignment', nativeRecommended: { q1: 'a' } } }));
+  assert.throws(() => parseState({ ...blankState(), pendingCard: { id: 'x', kind: 'alignment', nativeRecommended: { q1: [1] } } }));
   assert.throws(() => parseState({ ...blankState(), lastAction: { callId: 'c', action: 'confirm' } }));
   assert.throws(() => parseState({ ...blankState(), lastAction: { callId: '', action: 'status' } }));
+  const withRecommended = { ...blankState(), pendingCard: { id: 'x', kind: 'alignment', nativeCallId: 'c1', nativeRecommended: { q1: ['方案A'], q2: [] } } };
+  assert.deepEqual(parseState(withRecommended).pendingCard.nativeRecommended, { q1: ['方案A'], q2: [] });
   assert.ok(PHASES.includes('design_draft') && PHASES.includes('coding') && PHASES.includes('reviewing') && PHASES.includes('acceptance'));
   assert.ok(!PHASES.includes('design_confirmed') && !PHASES.includes('completed'));
   assert.deepEqual([...CARD_KINDS], ['alignment', 'requirements_confirm', 'design_confirm']);
@@ -138,7 +144,7 @@ test('parseState 接受合法状态并拒绝非法状态', () => {
 test('界面开关命令激活门禁，关闭只放开门禁并保留已加载技能与裁剪配置', () => {
   const activated = foldState(blankState(), ACTIVATE);
   assert.deepEqual(activated, {
-    v: 4, active: true, phase: 'alignment', topic: '', workflowSeq: 1, cardSeq: 0, pendingCard: null, lastAction: null, skillLoaded: false,
+    v: 5, active: true, phase: 'alignment', topic: '', workflowSeq: 1, cardSeq: 0, pendingCard: null, lastAction: null, skillLoaded: false,
     contextKey: '0:inactive', trim: { design: true, coding: true, review: true }, beforeCancel: null,
   });
   assert.ok(Object.is(foldState(activated, ACTIVATE), activated));
@@ -910,9 +916,147 @@ test('PTC 子调用 timed pending 结果保留卡片并由延迟回答推进', (
   });
   assert.equal(pending.pendingCard.nativeCallId, 'sub-timed');
   assert.equal(pending.phase, 'alignment');
-  const draft = foldState(pending, nativeReply('sub-timed', [{ id: 'q1', selected: ['方案B'] }]));
+ const draft = foldState(pending, nativeReply('sub-timed', [{ id: 'q1', selected: ['方案B'] }]));
+ assert.equal(draft.phase, 'requirements_draft');
+ assert.equal(draft.pendingCard, null);
+});
+
+test('PTC 子调用 timed pending 在 recommend 行为下按推荐答案自动推进并忽略晚答', () => {
+  const shown = alignmentCardShown();
+  const args = { questions: [{ id: 'q1', question: '范围？', options: [{ label: '方案A (Recommended)' }, { label: '方案B' }] }] };
+  const start = { type: 'tool/ptc-dispatch-start', data: { subCallId: 'sub-rec', name: 'ask_user_question', arguments: args } };
+  const bound = foldState(shown, start);
+  assert.deepEqual(bound.pendingCard.nativeRecommended, { q1: ['方案A (Recommended)'] });
+  const pendingEvent = {
+    type: 'tool/ptc-dispatch', data: {
+      subCallId: 'sub-rec', name: 'ask_user_question',
+      content: [{ type: 'text', text: JSON.stringify({ pending: true, callId: 'sub-rec', message: 'pending' }) }],
+    },
+  };
+  const advanced = foldState(bound, pendingEvent, { timeoutConfig: { timeoutEnabled: true, timeoutSeconds: 30, timeoutBehavior: 'recommend' } });
+  assert.equal(advanced.phase, 'requirements_draft');
+  assert.equal(advanced.pendingCard, null);
+  const late = foldState(advanced, nativeReply('sub-rec', [{ id: 'q1', selected: ['方案B'] }]));
+  assert.ok(Object.is(late, advanced));
+});
+
+test('recommendedNativeAnswers 按卡片类型与首位选项推荐标记推导推荐答案', () => {
+  assert.deepEqual(recommendedNativeAnswers('requirements_confirm', { questions: [] }), { decision: 'pass' });
+  assert.deepEqual(recommendedNativeAnswers('design_confirm', {}), { decision: 'pass' });
+  assert.deepEqual(recommendedNativeAnswers('unknown', {}), {});
+  assert.deepEqual(recommendedNativeAnswers('alignment', null), {});
+  const args = {
+    questions: [
+      { id: 'q1', question: 'a', options: [{ label: '方案A (Recommended)' }, { label: '方案B' }] },
+      { id: 'q2', question: 'b', options: [{ label: '方案C（推荐）' }, { label: '方案D' }] },
+      { id: 'q3', question: 'c', options: [{ label: '方案E (推荐)' }, { label: '方案F' }] },
+      { id: 'q4', question: 'd', options: [{ label: '方案G' }, { label: '方案H (Recommended)' }] },
+      { id: 'q5', question: 'e', options: [{ label: '方案I' }] },
+      { id: 'q6', question: 'f' },
+    ],
+  };
+  assert.deepEqual(recommendedNativeAnswers('alignment', args), {
+    q1: ['方案A (Recommended)'],
+    q2: ['方案C（推荐）'],
+    q3: ['方案E (推荐)'],
+    q4: [],
+    q5: [],
+    q6: [],
+  });
+  assert.deepEqual(recommendedNativeAnswers('alignment', { questions: [{ id: 'qw', question: 'q', options: [{ label: 'X ( recommended )' }, { label: 'Y' }] }] }), { qw: ['X ( recommended )'] });
+  assert.deepEqual(recommendedNativeAnswers('alignment', { questions: [{ id: 'qe', question: 'q', options: [{ label: 'X（Recommended）' }, { label: 'Y' }] }] }), { qe: ['X（Recommended）'] });
+  // 多选题取排在最前的推荐选项
+  assert.deepEqual(
+    recommendedNativeAnswers('alignment', { questions: [{ id: 'qm', question: 'q', multi_select: true, options: [{ label: '甲 (Recommended)' }, { label: '乙 (Recommended)' }] }] }),
+    { qm: ['甲 (Recommended)'] },
+  );
+});
+
+test('原生调用记录 nativeRecommended 并被 parseState 接受', () => {
+  const shown = alignmentCardShown();
+  const bound = foldState(shown, nativeCall(nativeAlignmentArgs(), 'rec-call'));
+  assert.deepEqual(bound.pendingCard.nativeRecommended, { q1: [] });
+  assert.deepEqual(parseState(bound).pendingCard.nativeRecommended, { q1: [] });
+  const args = { questions: [{ id: 'q1', question: '范围？', options: [{ label: '方案A (Recommended)' }, { label: '方案B' }] }] };
+  const boundRec = foldState(shown, nativeCall(args, 'rec-call-2'));
+  assert.deepEqual(boundRec.pendingCard.nativeRecommended, { q1: ['方案A (Recommended)'] });
+});
+
+test('超时 recommend 行为：对齐卡按首位推荐选项自动推进，晚答忽略', () => {
+  const config = { timeoutEnabled: true, timeoutSeconds: 5, timeoutBehavior: 'recommend' };
+  const shown = alignmentCardShown();
+  const args = { questions: [{ id: 'q1', question: '范围？', options: [{ label: '方案A (Recommended)' }, { label: '方案B' }] }] };
+  const bound = foldState(shown, nativeCall(args, 'timed-ask'));
+  const pendingEvent = nativeResult('timed-ask', { pending: true, callId: 'timed-ask', message: 'pending' });
+  const advanced = foldState(bound, pendingEvent, { timeoutConfig: config });
+  assert.equal(advanced.phase, 'requirements_draft');
+  assert.equal(advanced.pendingCard, null);
+  const late = nativeReply('timed-ask', [{ id: 'q1', selected: ['方案B'] }]);
+  assert.ok(Object.is(foldState(advanced, late, { timeoutConfig: config }), advanced));
+});
+
+test('超时 recommend 行为：对齐卡全部跳过只清卡不推进阶段，晚答忽略', () => {
+  const config = { timeoutEnabled: true, timeoutSeconds: 5, timeoutBehavior: 'recommend' };
+  const shown = alignmentCardShown();
+  const bound = foldState(shown, nativeCall(nativeAlignmentArgs(), 'skip-ask'));
+  const pendingEvent = nativeResult('skip-ask', { pending: true, callId: 'skip-ask', message: 'pending' });
+  const cleared = foldState(bound, pendingEvent, { timeoutConfig: config });
+  assert.equal(cleared.phase, 'alignment');
+  assert.equal(cleared.pendingCard, null);
+  const late = nativeReply('skip-ask', [{ id: 'q1', selected: ['方案A'] }]);
+  assert.ok(Object.is(foldState(cleared, late, { timeoutConfig: config }), cleared));
+});
+
+test('超时 recommend 行为：确认卡按 pass 自动推进并忽略晚答', () => {
+  const config = { timeoutEnabled: true, timeoutSeconds: 5, timeoutBehavior: 'recommend' };
+  const draft = requirementsDraft();
+  const reqPending = applyAction(draft, { action: 'request_requirements_confirm' }, 'call-req');
+  const reqBound = foldState(reqPending, nativeCall(nativeConfirmArgs(), 'timed-req'));
+  assert.deepEqual(reqBound.pendingCard.nativeRecommended, { decision: 'pass' });
+  const designed = foldState(reqBound, nativeResult('timed-req', { pending: true, callId: 'timed-req', message: 'pending' }), { timeoutConfig: config });
+  assert.equal(designed.phase, 'design_draft');
+  assert.equal(designed.pendingCard, null);
+  const late = nativeReply('timed-req', [{ id: 'decision', selected: ['需要修改 (revise)'] }]);
+  assert.ok(Object.is(foldState(designed, late, { timeoutConfig: config }), designed));
+
+  const trimmedDraft = requirementsDraftFor('design=off coding=on review=on');
+  const trimmedPending = applyAction(trimmedDraft, { action: 'request_requirements_confirm' }, 'call-req-trim');
+  const trimmedBound = foldState(trimmedPending, nativeCall(nativeConfirmArgs(), 'timed-req-trim'));
+  const coded = foldState(trimmedBound, nativeResult('timed-req-trim', { pending: true, callId: 'timed-req-trim', message: 'pending' }), { timeoutConfig: config });
+  assert.equal(coded.phase, 'coding');
+  assert.equal(coded.pendingCard, null);
+
+  const designPending = applyAction(designed, { action: 'request_design_confirm' }, 'call-design');
+  const designBound = foldState(designPending, nativeCall(nativeConfirmArgs(), 'timed-design'));
+  const codedDesign = foldState(designBound, nativeResult('timed-design', { pending: true, callId: 'timed-design', message: 'pending' }), { timeoutConfig: config });
+  assert.equal(codedDesign.phase, 'coding');
+  assert.equal(codedDesign.pendingCard, null);
+});
+
+test('超时 pending 行为保留待确认卡等待晚答；超时关闭与缺失推荐答案不自动推进', () => {
+  const pendingConfig = { timeoutEnabled: true, timeoutSeconds: 5, timeoutBehavior: 'pending' };
+  const recommendConfig = { timeoutEnabled: true, timeoutSeconds: 5, timeoutBehavior: 'recommend' };
+  const shown = alignmentCardShown();
+  const args = { questions: [{ id: 'q1', question: '范围？', options: [{ label: '方案A (Recommended)' }, { label: '方案B' }] }] };
+  const bound = foldState(shown, nativeCall(args, 'p-ask'));
+  const pendingEvent = nativeResult('p-ask', { pending: true, callId: 'p-ask', message: 'pending' });
+  const waiting = foldState(bound, pendingEvent, { timeoutConfig: pendingConfig });
+  assert.equal(waiting.phase, 'alignment');
+  assert.equal(waiting.pendingCard.nativeCallId, 'p-ask');
+  const late = nativeReply('p-ask', [{ id: 'q1', selected: ['方案B'] }]);
+  const draft = foldState(waiting, late, { timeoutConfig: pendingConfig });
   assert.equal(draft.phase, 'requirements_draft');
   assert.equal(draft.pendingCard, null);
+  // 超时关闭：pending 不推进（旧行为）
+  const disabledWaiting = foldState(bound, pendingEvent, { timeoutConfig: { timeoutEnabled: false, timeoutSeconds: 5, timeoutBehavior: 'recommend' } });
+  assert.equal(disabledWaiting.phase, 'alignment');
+  assert.equal(disabledWaiting.pendingCard.nativeCallId, 'p-ask');
+  assert.ok(Object.is(foldState(bound, pendingEvent), bound));
+  // 缺失 nativeRecommended 时保守保留 pending
+  const missingRec = { ...bound, pendingCard: { ...bound.pendingCard, nativeRecommended: undefined } };
+  const conservative = foldState(missingRec, pendingEvent, { timeoutConfig: recommendConfig });
+  assert.equal(conservative.phase, 'alignment');
+  assert.equal(conservative.pendingCard.nativeCallId, 'p-ask');
 });
 
 test('阶段上下文消息按 source 匹配更新 contextKey，不匹配或重复时返回原引用', () => {
@@ -953,7 +1097,7 @@ test('parseGateCommand 解析 on/off/cancel/trim 语法与非法输入', () => {
   assert.deepEqual(parseGateCommand('trim design=off coding=on review=off'), { type: 'trim', changes: { design: false, coding: true, review: false } });
   assert.deepEqual(parseGateCommand('  TRIM   DESIGN=OFF   CODING=ON  '), { type: 'trim', changes: { design: false, coding: true } });
   assert.deepEqual(parseGateCommand('trim design=on design=on'), { type: 'trim', changes: { design: true } });
-  for (const bad of [null, undefined, 1, '', '   ', 'on extra', 'off now', 'cancel please', 'trim', 'trim design', 'trim design=maybe', 'trim foo=on', 'trim design=off foo=on', 'trim design=off design=on', 'trim design', 'trim =on', 'trim design=on=off']) {
+  for (const bad of [null, undefined, 1, '', '   ', 'on extra', 'off now', 'cancel please', 'timeout-check', 'timeout-check extra', 'trim', 'trim design', 'trim design=maybe', 'trim foo=on', 'trim design=off foo=on', 'trim design=off design=on', 'trim design', 'trim =on', 'trim design=on=off']) {
     assert.equal(parseGateCommand(bad), null, `input ${String(bad)} must be rejected`);
   }
 });

@@ -41,3 +41,41 @@ test('makeAskToolFor 绑定 tools 并返回检测结果', () => {
   assert.equal(askToolFor(agent), ASK_TOOL_NATIVE);
   assert.equal(askToolFor(undefined), ASK_TOOL_DEEP_PTC);
 });
+
+test('resolveAskTool：preferNative 为 true 时优先原生 ask_user_question，缺失回退 ask_user', () => {
+  const agent = { session: {} };
+  const both = toolsWith(new Set(['ask_user', 'ask_user_question']));
+  assert.equal(resolveAskTool(both, agent, { preferNative: true }), ASK_TOOL_NATIVE);
+  assert.equal(resolveAskTool(both, agent, { preferNative: false }), ASK_TOOL_DEEP_PTC);
+  assert.equal(resolveAskTool(both, agent), ASK_TOOL_DEEP_PTC);
+  assert.equal(resolveAskTool(toolsWith(new Set(['ask_user'])), agent, { preferNative: true }), ASK_TOOL_DEEP_PTC);
+  assert.equal(resolveAskTool(toolsWith(new Set(['ask_user_question'])), agent, { preferNative: true }), ASK_TOOL_NATIVE);
+  assert.equal(resolveAskTool(toolsWith(new Set()), agent, { preferNative: true }), ASK_TOOL_DEEP_PTC);
+  assert.equal(resolveAskTool(undefined, agent, { preferNative: true }), ASK_TOOL_DEEP_PTC);
+  assert.equal(resolveAskTool(both, undefined, { preferNative: true }), ASK_TOOL_DEEP_PTC);
+  const throwing = { get() { throw new Error('registry unavailable'); } };
+  assert.equal(resolveAskTool(throwing, agent, { preferNative: true }), ASK_TOOL_DEEP_PTC);
+});
+
+test('makeAskToolFor 支持布尔值与函数形式的 preferNative，并在异常时回退默认优先顺序', () => {
+  const agent = { session: {} };
+  const both = toolsWith(new Set(['ask_user', 'ask_user_question']));
+  const prefer = makeAskToolFor(both, true);
+  assert.equal(prefer(agent), ASK_TOOL_NATIVE);
+  assert.equal(prefer(undefined), ASK_TOOL_DEEP_PTC);
+  assert.equal(makeAskToolFor(both, false)(agent), ASK_TOOL_DEEP_PTC);
+  assert.equal(makeAskToolFor(both)(agent), ASK_TOOL_DEEP_PTC);
+
+  let enabled = false;
+  const dynamic = makeAskToolFor(both, () => enabled);
+  assert.equal(dynamic(agent), ASK_TOOL_DEEP_PTC);
+  enabled = true;
+  assert.equal(dynamic(agent), ASK_TOOL_NATIVE);
+  enabled = false;
+  assert.equal(dynamic(agent), ASK_TOOL_DEEP_PTC);
+  // 函数抛错按 preferNative=false 处理，保持 ask_user 优先
+  const broken = makeAskToolFor(both, () => { throw new Error('config unavailable'); });
+  assert.equal(broken(agent), ASK_TOOL_DEEP_PTC);
+  const onlyNative = makeAskToolFor(toolsWith(new Set(['ask_user_question'])), true);
+  assert.equal(onlyNative(agent), ASK_TOOL_NATIVE);
+});

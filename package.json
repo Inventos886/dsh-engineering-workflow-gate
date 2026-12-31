@@ -1,7 +1,7 @@
 {
   "name": "dsh-engineering-workflow-gate",
-  "version": "0.3.1",
-  "description": "Engineering workflow confirmation gate for DeepSeek Harness: five-stage workflow with stage trimming, header entry and settings popover, in-session Engineering page with artifact listing and preview, forced skill load, session projection, workflow_gate tool, tool guard, and bundled engineering-workflow skill auto-install.",
+  "version": "0.4.0",
+  "description": "Engineering workflow confirmation gate for DeepSeek Harness: five-stage workflow with stage trimming, header entry and settings popover, in-session Engineering page with artifact listing and preview, forced skill load, session projection, workflow_gate tool, tool guard, bundled engineering-workflow skill auto-install, and question-card timeout settings in DSH Settings with native timed ask_user_question, timeout behaviors (pending/recommend), and a fixed note that timeout configuration is supported only for the official question card.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -36,7 +36,8 @@
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-api-remotes",
-        "@deepseek-ai/dsh-client-ui-sidebar-right"
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-settings"
       ]
     }
   },
